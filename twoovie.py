@@ -258,6 +258,7 @@ class FileIndex(object):
         self._lock = threading.Lock()
         self._entries = []
         self._scanning = False
+        self.stopped = False       # the last scan was stopped by the user
         self._removals = []        # removals made while a scan is running
         self.progress = {"current": "", "count": 0, "done": True}
         self.last_roots = []
@@ -402,6 +403,7 @@ class FileIndex(object):
                 for removal in self._removals:
                     entries = removal(entries)
                 self._entries = entries
+                self.stopped = bool(stop_flag and stop_flag.value)
                 self._scanning = False
                 count = len(entries)
             self.last_scan_time = time.time()
@@ -422,7 +424,8 @@ class FileIndex(object):
     def _walk(root, follow_links, excludes, stop_flag=None):
         """Iterative os.scandir walk (fast, no recursion limit).
 
-        Symlinks/junctions are never descended into unless
+        Symlinked files are never indexed. Symlinked folders and
+        junctions are never descended into unless
         `follow_links` is on; even then, a realpath set guards against
         loops (e.g. C:\\Music\\shortcut -> C:\\Music), which matters on
         Windows where junctions are common.
@@ -934,6 +937,35 @@ def with_subtitles(entries):
     return out
 
 
+def mpcpl_text(selected, index_entries):
+    """MPC-HC playlist of the selected entries, in their order. Subtitle
+    files found in the index next to an entry named 'name.mp4' ('name.srt',
+    'name.<x>.srt') are listed with videos; selected subtitle files do not
+    become playlist items themselves."""
+    videos = type_extensions(("video",))
+    folders = set(e[1] for e in selected if e[2] in videos)
+    subs = {}
+    for e in index_entries:
+        if e[2] in SUBTITLE_EXTS and e[1] in folders:
+            subs.setdefault(e[1], []).append(e)
+    lines = ["MPCPLAYLIST"]
+    n = 0
+    for e in selected:
+        if e[2] in SUBTITLE_EXTS:
+            continue
+        n += 1
+        lines.append("%d,type,0" % n)
+        lines.append("%d,filename,%s" % (n, full_path(e)))
+        if e[2] in videos:
+            prefix = e[0][:-len(e[2])]       # name including the period
+            for sub_entry in sorted(subs.get(e[1], ()),
+                                    key=lambda x: natural_key(x[0])):
+                if sub_entry[0].startswith(prefix):
+                    lines.append("%d,subtitle,%s"
+                                 % (n, full_path(sub_entry)))
+    return "\n".join(lines) + "\n"
+
+
 def name_width(room, name_need, path_need):
     """Automatic width of the Name column; Path gets `room` minus this.
     Name gets 60%, adjusted to the contents but never below half."""
@@ -1111,6 +1143,7 @@ class SearchTab(ttk.Frame):
         self.name_ratio = 0.6      # Name's share of Name+Path once manual
         self._dragged = None       # column whose separator is being dragged
         self._shown = 0            # rows currently inserted (lazy loading)
+        self._populating = False
         self.selected_count = 0
         self._menu = None          # last right-click menu
         self._anchor = None        # start row of a Shift+key selection
@@ -1277,12 +1310,14 @@ class SearchTab(ttk.Frame):
 
     def _populate(self):
         tree = self.tree
+        self._populating = True    # no lazy loading while rows are replaced
         tree.delete(*tree.get_children())
         self._shown = 0
         self._content_need = None
         self._anchor = None
         self.selected_count = 0
         self._insert_more()
+        self._populating = False
         # Smart auto-resize: refit columns when the query changed.
         text = self.ent.get()
         if text != self._last_fit_text or self.manual_cols:
@@ -1305,7 +1340,7 @@ class SearchTab(ttk.Frame):
 
     def _on_scroll(self, first, last):
         self._vsb.set(first, last)
-        if float(last) >= 0.999 and self._shown < len(self.view):
+        if not self._populating and float(last) >= 0.999 and self._shown < len(self.view):
             self._insert_more()
 
     def _on_configure(self, _event=None):
@@ -1627,7 +1662,10 @@ class SearchTab(ttk.Frame):
                          if multi else "Copy file name with path",
                          command=self.on_copy_paths)
         menu.add_command(label="Copy folder path", command=self._copy_folder)
-        if not multi:
+        if multi:
+            menu.add_command(label="Create playlist...",
+                             command=self.on_playlist)
+        else:
             menu.add_command(label="Properties", command=self.on_properties)
         menu.add_separator()
         menu.add_command(label="Delete%s (to Recycle Bin)"
@@ -1639,6 +1677,28 @@ class SearchTab(ttk.Frame):
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+    def on_playlist(self):
+        selected = self.selected_entries()
+        if not selected:
+            return
+        target = filedialog.asksaveasfilename(
+            parent=self, title="Save playlist", defaultextension=".mpcpl",
+            initialfile="playlist.mpcpl",
+            filetypes=[("MPC-HC playlist", "*.mpcpl")])
+        if not target:
+            return
+        text = mpcpl_text(selected, self.app.index.snapshot())
+        try:
+            # UTF-8 with BOM and CRLF line ends
+            with open(target, "w", encoding="utf-8-sig",
+                      newline="\r\n") as f:
+                f.write(text)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE,
+                                 "Could not save the playlist:\n%s" % exc)
+            return
+        self.app.set_status_temp("Playlist saved: %s" % target)
 
     def on_copy_names(self, _event=None):
         sel = self.selected_entries()
@@ -1883,7 +1943,7 @@ class TwoovieApp(tk.Tk):
                 APP_TITLE,
                 "Remove '%s' from the index?\n\n(%s)\n\n"
                 "The files themselves are not touched."
-                % (fo["name"], fo["path"])):
+                % (fo["name"], fo["path"]), default="no"):
             return
         self.folders.remove(fo)
         self.index.remove_under([fo["path"]])
@@ -1931,7 +1991,8 @@ class TwoovieApp(tk.Tk):
                                  follow_links=False,
                                  excludes=self.settings.get("excludes", []),
                                  stop_flag=self.stop_flag,
-                                 on_done=self._scan_done):
+                                 on_done=lambda count, err:
+                                 self._scan_done(count, err, roots)):
             self._expected = self._expected_files(roots)
             self.pb.pack(side="right", padx=(0, 6), pady=2,
                          before=self.idx_lbl)
@@ -1972,12 +2033,13 @@ class TwoovieApp(tk.Tk):
         self.stop_flag.set()
         self.status.config(text="Stopping after current folder...")
 
-    def _scan_done(self, count, err):
+    def _scan_done(self, count, err, roots):
         # called from worker thread -> marshal to UI thread
-        roots = list(self.last_scan_roots)
-        self.ui_threadsafe(lambda: self._scan_done_ui(count, err, roots))
+        stopped = self.index.stopped
+        self.ui_threadsafe(
+            lambda: self._scan_done_ui(count, err, roots, stopped))
 
-    def _scan_done_ui(self, count, err, roots):
+    def _scan_done_ui(self, count, err, roots, stopped):
         self.pb.stop()
         self.pb.pack_forget()
         self.pb_over.pack_forget()
@@ -1987,13 +2049,13 @@ class TwoovieApp(tk.Tk):
                 for fo in self.folders:
                     if os.path.normcase(fo["path"]) == os.path.normcase(r):
                         fo["last_scan"] = now
-            self.save_settings()
         self.recalc_folder_stats()
-        if not err and not self.stop_flag.value:    # complete scans only
+        if not err and not stopped:                 # complete scans only
             scanned = set(os.path.normcase(r) for r in roots)
             for fo in self.folders:
                 if os.path.normcase(fo["path"]) in scanned:
                     fo["last_count"] = self.folder_stats[fo["path"]][0]
+        if not err:
             self.save_settings()
         self.update_index_label()
         if err:
@@ -2096,7 +2158,8 @@ class TwoovieApp(tk.Tk):
         self.update_index_label()
 
     def clear_index(self):
-        if messagebox.askyesno(APP_TITLE, "Clear the whole index?"):
+        if messagebox.askyesno(APP_TITLE, "Clear the whole index?",
+                               default="no"):
             if self.index.is_scanning():
                 self.stop_scan()
             self.index.clear()
@@ -2335,6 +2398,7 @@ ACTIONS
   Ctrl+A (in the list) ........ select all files
   Alt+Enter / right-click ..... reveal, copy names/paths, Properties,
                                 delete to Recycle Bin
+  Right-click several files ... "Create playlist..." (MPC-HC .mpcpl)
   Deleting always asks first and is never permanent: files the Recycle
   Bin can't take (e.g. network drives) are left alone.
 """
@@ -2345,11 +2409,23 @@ def show_help(parent):
     top.title("Help - " + APP_TITLE)
     txt = tk.Text(top, wrap="word", width=78, height=28,
                   font=("Consolas", 10))
-    txt.pack(fill="both", expand=True, padx=6, pady=6)
+    ttk.Button(top, text="Close", command=top.destroy).pack(side="bottom",
+                                                            pady=(0, 6))
+    bar = ttk.Scrollbar(top, orient="vertical", command=txt.yview)
+    bar.pack(side="right", fill="y", padx=(0, 6), pady=6)
+    txt.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+    txt.config(yscrollcommand=bar.set)
     txt.insert("1.0", HELP_TEXT)
     txt.config(state="disabled")
-    ttk.Button(top, text="Close", command=top.destroy).pack(pady=(0, 6))
     top.transient(parent)
+    # centred over the main window, a little below its top edge
+    top.update_idletasks()
+    x = parent.winfo_rootx() + (parent.winfo_width()
+                                - top.winfo_reqwidth()) // 2
+    y = parent.winfo_rooty() + 60
+    x = max(0, min(x, top.winfo_screenwidth() - top.winfo_reqwidth()))
+    y = max(0, min(y, top.winfo_screenheight() - top.winfo_reqheight() - 60))
+    top.geometry("+%d+%d" % (x, y))
 
 
 def main():

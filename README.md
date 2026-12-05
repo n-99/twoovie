@@ -26,6 +26,7 @@ entirely from RAM; no background indexing, no waiting.
 | No result cap | every match is reachable — results render in chunks and more rows appear as you scroll, so typing stays instant even with 100,000+ matches |
 | Status line | shows how many files **each tab** found, plus the total index size |
 | Right-click menu | *Copy file names*, *Copy file names with paths*, *Properties* (Windows dialog), open (asks above 20 files), reveal in Explorer, delete to Recycle Bin (asks first; never deletes permanently, so files on drives without a Recycle Bin are left alone) |
+| Playlists | select several files, right-click → *Create playlist...* saves an MPC-HC `.mpcpl`; videos get their indexed subtitles |
 | Open actions | double-click a row opens the file; double-click the **Path** column opens Explorer with the file selected |
 
 ## Filter syntax (foobar2000 quick-search style)
