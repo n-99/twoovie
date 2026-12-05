@@ -44,6 +44,7 @@ import threading
 import time
 import tkinter as tk
 
+from bisect import bisect_left
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
@@ -855,6 +856,37 @@ def type_extensions(keys):
                for ext in exts.split())
 
 
+SUBTITLE_EXTS = frozenset("srt vtt ass ssa sub".split())
+SUBS_KEY, SUBS_SYMBOL = "subs", "\u241a"
+
+
+def with_subtitles(entries):
+    """The video files that have a subtitle file in the same folder, named
+    like the video: 'Video.mp4' <- 'Video.sub', 'Video.jp.vtt'. The video's
+    name must not run on into a letter or digit, so 'Episode 10.srt' does
+    not count for 'Episode 1.mp4'."""
+    subs = {}                              # folder -> subtitle names, sorted
+    for e in entries:
+        if e[2] in SUBTITLE_EXTS:
+            subs.setdefault(e[1], []).append(e[0])
+    for names in subs.values():
+        names.sort()
+    videos = type_extensions(("video",))
+    out = []
+    for e in entries:
+        if e[2] not in videos or e[1] not in subs:
+            continue
+        stem = e[0][:-(len(e[2]) + 1)]
+        names = subs[e[1]]
+        i = bisect_left(names, stem)
+        while i < len(names) and names[i].startswith(stem):
+            if not names[i][len(stem):len(stem) + 1].isalnum():
+                out.append(e)
+                break
+            i += 1
+    return out
+
+
 def name_width(room, name_need, path_need):
     """Automatic width of the Name column; Path gets `room` minus this.
     Name gets 60%, adjusted to the contents but never below half."""
@@ -1046,7 +1078,9 @@ class SearchTab(ttk.Frame):
                           command=self.app.new_tab)
         plus.pack(side="right")
         # packed right-to-left, so iterate in reverse
-        for key, symbol, _exts in reversed(TYPE_FILTERS):
+        buttons = [(key, symbol) for key, symbol, _exts in TYPE_FILTERS]
+        buttons.insert(2, (SUBS_KEY, SUBS_SYMBOL))
+        for key, symbol in reversed(buttons):
             var = self.kind_vars[key] = tk.BooleanVar(self, False)
             btn = ttk.Checkbutton(bar, text=symbol, width=3, variable=var,
                                   style="Toolbutton", takefocus=False,
@@ -1113,6 +1147,8 @@ class SearchTab(ttk.Frame):
 
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<ButtonPress-1>", self.on_press)
+        self.tree.bind("<Shift-ButtonPress-1>", self.on_shift_press)
+        self.tree.bind("<Shift-Double-Button-1>", self.on_shift_press)
         self.tree.bind("<ButtonRelease-1>", self.on_release)
         self.tree.bind("<Return>", self.on_open)
         self.tree.bind("<Alt-Return>", self.on_reveal)
@@ -1165,6 +1201,8 @@ class SearchTab(ttk.Frame):
         self.app.set_tab_title(self, derive_title(text))
         q = Query(text)
         src = self.app.index.snapshot()
+        if SUBS_KEY in self.kinds():
+            src = with_subtitles(src)
         exts = type_extensions(self.kinds())
         matches = [e for e in src
                    if (not exts or e[2] in exts)
@@ -1332,14 +1370,32 @@ class SearchTab(ttk.Frame):
 
     def on_press(self, event):
         self._dragged = None
-        self._anchor = None
         row = self.tree.identify_row(event.y)
         if row:
+            self._anchor = int(row)    # a later Shift selects from here
             self.tree.focus(row)       # keyboard continues from the click
         if self.tree.identify("region", event.x, event.y) == "separator":
             ci = int(self.tree.identify_column(event.x)[1:]) - 1
             if 0 <= ci < len(COLUMNS):
                 self._dragged = (COLUMNS[ci], self._widths())
+
+    def on_shift_press(self, event):
+        """Select everything from the anchor to the clicked row (added to
+        the selection when Ctrl is held too)."""
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return self.on_press(event)
+        if self._anchor is None:
+            self._anchor = int(self.tree.focus() or row)
+        lo, hi = sorted((self._anchor, int(row)))
+        rows = [str(i) for i in range(lo, hi + 1)]
+        if event.state & 0x0004:                              # Ctrl
+            self.tree.selection_add(rows)
+        else:
+            self.tree.selection_set(rows)
+        self.tree.focus(row)
+        self.tree.focus_set()
+        return "break"
 
     def on_release(self, _event):
         if self._dragged:
@@ -1374,6 +1430,7 @@ class SearchTab(ttk.Frame):
             self.tree.focus_set()
             self.tree.focus(row)
             self.tree.selection_set(row)
+            self._anchor = int(row)
             self.tree.see(row)
         return "break"
 
@@ -1400,7 +1457,7 @@ class SearchTab(ttk.Frame):
             lo, hi = sorted((self._anchor, target))
             self.tree.selection_set([str(i) for i in range(lo, hi + 1)])
         else:
-            self._anchor = None
+            self._anchor = target
             self.tree.selection_set(str(target))
         self.tree.focus(str(target))
         self.tree.see(str(target))
@@ -1485,6 +1542,8 @@ class SearchTab(ttk.Frame):
             return
         if row not in self.tree.selection():
             self.tree.selection_set(row)
+            self.tree.focus(row)
+            self._anchor = int(row)
         multi = len(self.tree.selection()) > 1
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label="Open", command=self.on_open)
@@ -2141,7 +2200,8 @@ FILTER SYNTAX (space-separated tokens, all must match; name AND path)
 
 TYPE BUTTONS (left of [+])
   Show only images, video, audio, documents or archives. Several can be
-  on at once; they combine with the filter text.
+  on at once; they combine with the filter text. The button right of
+  the video button shows only videos with subtitles in the same folder.
 
 SORTING
   Click a column header: ascending -> descending -> neutral. The active
