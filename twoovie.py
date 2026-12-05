@@ -272,6 +272,7 @@ class FileIndex(object):
         self.completed = []        # roots the last scan finished
         self.unreachable = []      # roots it could not read (entries kept)
         self._removals = []        # removals made while a scan is running
+        self.ignored = frozenset() # normcase paths the scan never enters
         self.progress = {"current": "", "count": 0, "done": True}
         self.last_roots = []
         self.last_scan_time = None
@@ -411,7 +412,8 @@ class FileIndex(object):
                     unreachable.append(root)
                     entries.extend(before)
                     continue
-                walker = (self._walk(root, follow_links, excludes, stop_flag)
+                walker = (self._walk(root, follow_links, excludes, stop_flag,
+                                     self.ignored)
                           if recursive else self._walk_flat(root))
                 found = []
                 for dirpath, filename, size, mtime in walker:
@@ -460,7 +462,7 @@ class FileIndex(object):
                     pass
 
     @staticmethod
-    def _walk(root, follow_links, excludes, stop_flag=None):
+    def _walk(root, follow_links, excludes, stop_flag=None, ignored=()):
         """Iterative os.scandir walk (fast, no recursion limit).
 
         Symlinked files are never indexed. Symlinked folders and
@@ -483,6 +485,8 @@ class FileIndex(object):
             if stop_flag and stop_flag.value:
                 return
             d = pop()
+            if ignored and os.path.normcase(d) in ignored:
+                continue
             try:
                 it = scandir(d)
             except OSError:
@@ -662,19 +666,27 @@ def compile_glob(pattern):
 class Query(object):
     """Parsed query; empty query matches everything."""
 
-    __slots__ = ("raw", "words", "globs", "sizes", "dates", "exts", "empty")
+    __slots__ = ("raw", "words", "globs", "sizes", "dates", "exts", "nots",
+                 "empty")
 
     def __init__(self, text):
         self.raw = text
         self.words, self.globs = [], []
         self.sizes, self.dates = [], []
         self.exts = set()
+        self.nots = []             # queries from '/term': must NOT match
         # Split on whitespace, honouring "double quoted" phrases only.
         # Apostrophes and # are ordinary characters (the old app broke on
         # them); a stray quote is ignored.
-        toks = [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', text)]
-        toks = [t for t in toks if t]
-        for tok in toks:
+        for tok in re.findall(r'/?"[^"]*"|\S+', text):
+            if tok.startswith("/"):
+                excluded = Query(tok[1:])
+                if not excluded.empty:
+                    self.nots.append(excluded)
+                continue
+            tok = tok.strip('"')
+            if not tok:
+                continue
             kind, val = parse_token(tok)
             if kind == "word":
                 self.words.append(val)
@@ -687,9 +699,12 @@ class Query(object):
             else:
                 self.exts |= val
         self.empty = not (self.words or self.globs or self.sizes
-                          or self.dates or self.exts)
+                          or self.dates or self.exts or self.nots)
 
     def matches(self, name_l, path_l, ext, size, mtime):
+        for q in self.nots:
+            if q.matches(name_l, path_l, ext, size, mtime):
+                return False
         for w in self.words:
             if w not in name_l and w not in path_l:
                 return False
@@ -1088,6 +1103,10 @@ class TabBar(tk.Frame):
         self.buttons[tab] = (f, lbl, x)
         self._schedule(False)
 
+    def move_before(self, tab, other):
+        self.buttons[tab][0].pack_configure(before=self.buttons[other][0])
+        self._schedule(True)
+
     # -- scrolling ---------------------------------------------------------
 
     def _schedule(self, reveal):
@@ -1191,6 +1210,7 @@ class SearchTab(ttk.Frame):
         self._shown = 0            # rows currently inserted (lazy loading)
         self._populating = False
         self.selected_count = 0
+        self.selected_size = 0
         self._menu = None          # last right-click menu
         self._anchor = None        # start row of a Shift+key selection
         self.kind_vars = {}        # type filter key -> BooleanVar
@@ -1276,6 +1296,7 @@ class SearchTab(ttk.Frame):
         self.tree.bind("<Return>", self.on_open)
         self.tree.bind("<Alt-Return>", self.on_reveal)
         self.tree.bind("<Control-c>", self.on_copy_paths)
+        self.tree.bind("<Shift-Delete>", self._delete)
         self.tree.bind("<Control-a>", self.select_all)
         self.tree.bind("<Control-A>", self.select_all)
         for key in ("Up", "Down", "Prior", "Next", "Home", "End"):
@@ -1560,7 +1581,9 @@ class SearchTab(ttk.Frame):
     # -- selection ---------------------------------------------------------
 
     def _on_select(self, _event=None):
-        self.selected_count = len(self.tree.selection())
+        sel = self.tree.selection()
+        self.selected_count = len(sel)
+        self.selected_size = sum(self.view[int(i)][4] for i in sel)
         self.app.update_index_label()
 
     def _load_up_to(self, index):
@@ -1725,6 +1748,7 @@ class SearchTab(ttk.Frame):
         menu.add_separator()
         menu.add_command(label="Delete%s (to Recycle Bin)"
                          % (" selected" if multi else ""),
+                         accelerator="Shift+Del",
                          command=self._delete)
         menu.add_command(label="Refresh this view",
                          command=lambda: self.apply_filter(force=True))
@@ -1778,10 +1802,10 @@ class SearchTab(ttk.Frame):
             copy_to_clipboard(self, sel[0][1])
             self.app.set_status_temp("Copied folder path to clipboard")
 
-    def _delete(self):
+    def _delete(self, _event=None):
         paths = [full_path(e) for e in self.selected_entries()]
         if not paths:
-            return
+            return "break"
         what = ("'%s'" % os.path.basename(paths[0]) if len(paths) == 1
                 else "%d files" % len(paths))
         listing = "\n".join(paths[:10])
@@ -1792,8 +1816,9 @@ class SearchTab(ttk.Frame):
                 "Are you sure about deleting %s?\n\n%s\n\n"
                 "(Moves to the Recycle Bin.)" % (what, listing),
                 icon="warning", default="no"):
-            return
+            return "break"
         self.app.delete_files(paths)
+        return "break"
 
 
 class TwoovieApp(tk.Tk):
@@ -1810,6 +1835,9 @@ class TwoovieApp(tk.Tk):
         self._expected = 0         # file count the running scan should reach
         self.search_tabs = []
         self.current = None
+        self.closed_tabs = []      # (position, search text, type buttons)
+        self._menu_paths = {}      # Folders menu index -> folder path
+        self._hover_path = None
         self.last_scan_roots = []
 
         WinState(self, (980, 640))
@@ -1821,6 +1849,10 @@ class TwoovieApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bind_all("<Control-t>", lambda e: self.new_tab())
         self.bind_all("<Control-w>", lambda e: self.close_tab())
+        for seq in ("<Control-Shift-T>", "<Control-Shift-t>"):
+            self.bind_all(seq, lambda e: self.reopen_tab())
+        for seq in ("<F3>", "<Control-l>", "<Control-L>"):
+            self.bind_all(seq, lambda e: self.current.focus_filter())
         self.bind_all("<Control-Tab>", lambda e: self.cycle_tab(1))
         self.bind_all("<Control-Shift-Tab>", lambda e: self.cycle_tab(-1))
         try:
@@ -1851,11 +1883,15 @@ class TwoovieApp(tk.Tk):
                            command=self.new_tab)
         m_file.add_command(label="Close tab", accelerator="Ctrl+W",
                            command=self.close_tab)
+        m_file.add_command(label="Reopen closed tab",
+                           accelerator="Ctrl+Shift+T", command=self.reopen_tab)
         m_file.add_separator()
         m_file.add_command(label="Quit", command=self.on_close)
         menubar.add_cascade(label="File", menu=m_file)
 
-        self.m_folders = tk.Menu(menubar, tearoff=0,
+        self.bind_class("Menu", "<<MenuSelect>>", self._on_menu_select,
+                        add="+")
+        self.m_folders = tk.Menu(menubar, name="foldersmenu", tearoff=0,
                                  postcommand=self._rebuild_folders_menu)
         menubar.add_cascade(label="Folders", menu=self.m_folders)
 
@@ -1874,6 +1910,7 @@ class TwoovieApp(tk.Tk):
     def _rebuild_folders_menu(self):
         m = self.m_folders
         m.delete(0, "end")
+        self._menu_paths = {}
         for old in m.winfo_children():         # last time's submenus
             old.destroy()
         if self.index.is_scanning():
@@ -1902,11 +1939,38 @@ class TwoovieApp(tk.Tk):
             sub.add_command(label="Remove",
                             command=lambda f=fo: self.remove_folder(f))
             m.add_cascade(label=label, menu=sub)
+            self._menu_paths[m.index("end")] = fo["path"]
         m.add_separator()
         m.add_command(label="Add folder to index...", command=self.add_folder)
+        m.add_command(label="Ignore folder...", command=self.ignore_folder)
+        if self.ignored_folders():
+            ign = tk.Menu(m, tearoff=0)
+            for p in self.ignored_folders():
+                ign.add_command(label="Stop ignoring  %s" % p,
+                                command=lambda p=p: self.unignore_folder(p))
+            m.add_cascade(label="Ignored folders", menu=ign)
         m.add_command(label="Rescan all", accelerator="F5",
                       command=self.rescan_all)
         m.add_command(label="Clear index", command=self.clear_index)
+
+    def _on_menu_select(self, event):
+        # On Windows the visible menu is Tk's clone of ours, and arrives as
+        # a plain path name such as '.#menu.#menu#foldersmenu'.
+        menu = str(event.widget)
+        if not menu.split(".")[-1].endswith("foldersmenu"):
+            return
+        try:
+            index = self.tk.getint(self.tk.call(menu, "index", "active"))
+        except (tk.TclError, ValueError):
+            index = None                      # nothing highlighted
+        path = self._menu_paths.get(index)
+        if path:
+            self._hover_path = path
+            self.status.config(text=path)
+        elif self._hover_path:
+            self._hover_path = None
+            self.update_status()
+        self.update_idletasks()
 
     def _build_ui(self):
         self.tabbar = TabBar(self, self)
@@ -1984,6 +2048,12 @@ class TwoovieApp(tk.Tk):
                for fo in self.folders):
             messagebox.showinfo(APP_TITLE, "That folder is already indexed.")
             return
+        if under_any_root(os.path.normcase(d),
+                          [os.path.normcase(p)
+                           for p in self.ignored_folders()]):
+            messagebox.showinfo(APP_TITLE, "That folder is ignored. Remove it "
+                                "from \"Ignored folders\" first.")
+            return
         name = simpledialog.askstring(
             APP_TITLE, "Display name for this folder in the Folders menu:",
             initialvalue=os.path.basename(d) or d, parent=self)
@@ -2014,6 +2084,49 @@ class TwoovieApp(tk.Tk):
         if not self.index.is_scanning():
             self.index.save_cache(self.index.cache_path)
 
+    def ignored_folders(self):
+        paths = self.settings.get("ignored_folders", [])
+        if not isinstance(paths, list):
+            return []
+        return [p for p in paths if isinstance(p, str)]
+
+    def ignore_folder(self):
+        d = filedialog.askdirectory(title="Choose a folder to ignore")
+        if not d:
+            return
+        d = os.path.normpath(d)
+        norm = os.path.normcase(d)
+        if any(under_any_root(os.path.normcase(fo["path"]), (norm,))
+               for fo in self.folders):
+            messagebox.showinfo(
+                APP_TITLE, "That is, or contains, an indexed folder. Use "
+                "\"Remove\" on that folder instead.")
+            return
+        if not messagebox.askyesno(
+                APP_TITLE, "Ignore this folder and its subfolders?\n\n%s\n\n"
+                "Its files are removed from the index and skipped by future "
+                "scans. The files themselves are not touched." % d,
+                default="no"):
+            return
+        paths = self.ignored_folders()
+        if norm not in [os.path.normcase(p) for p in paths]:
+            self.settings["ignored_folders"] = paths + [d]
+        self.index.remove_under([d])
+        self._save_index()
+        self.recalc_folder_stats()
+        for fo in self.folders:       # expected size of the next scan
+            if under_any_root(norm, (os.path.normcase(fo["path"]),)):
+                fo["last_count"] = self.folder_stats[fo["path"]][0]
+        self.save_settings()
+        self.refresh_all_tabs()
+
+    def unignore_folder(self, path):
+        self.settings["ignored_folders"] = [p for p in self.ignored_folders()
+                                            if p != path]
+        self.save_settings()
+        messagebox.showinfo(APP_TITLE, "No longer ignored. Rescan to get its "
+                            "files back:\n\n%s" % path)
+
     def rename_folder(self, fo):
         name = simpledialog.askstring(APP_TITLE, "New display name:",
                                       initialvalue=fo["name"], parent=self)
@@ -2039,8 +2152,11 @@ class TwoovieApp(tk.Tk):
         roots = [os.path.normpath(r) for r in roots]
         self.save_settings()
         self.stop_flag.clear()
+        self._hover_path = None
         self.index.cache_enabled = True
         self.index.cache_path = DEFAULT_CACHE
+        self.index.ignored = frozenset(os.path.normcase(p)
+                                       for p in self.ignored_folders())
         self.last_scan_roots = list(roots)
         if self.index.start_scan(roots, recursive=True,
                                  follow_links=False,
@@ -2159,6 +2275,11 @@ class TwoovieApp(tk.Tk):
             tab = self.current
         if tab not in self.search_tabs:
             return
+        text, kinds = tab.ent.get(), tab.kinds()
+        if text.strip() or kinds:         # blank tabs aren't worth reopening
+            self.closed_tabs.append((self.search_tabs.index(tab), text,
+                                     kinds))
+            del self.closed_tabs[:-20]
         if len(self.search_tabs) == 1:
             tab.ent.delete(0, "end")
             tab.set_kinds(())
@@ -2175,6 +2296,22 @@ class TwoovieApp(tk.Tk):
             self.select_tab(self.search_tabs[min(i, len(self.search_tabs) - 1)])
         else:
             self.update_status()
+        self.save_settings()
+
+    def reopen_tab(self):
+        if not self.closed_tabs:
+            return
+        position, text, kinds = self.closed_tabs.pop()
+        tab = self.new_tab()
+        self.search_tabs.remove(tab)
+        position = min(position, len(self.search_tabs))
+        self.search_tabs.insert(position, tab)
+        if position + 1 < len(self.search_tabs):
+            self.tabbar.move_before(tab, self.search_tabs[position + 1])
+        tab.ent.insert(0, text)
+        tab.set_kinds(kinds)
+        tab.apply_filter(force=True)
+        tab.focus_filter()
         self.save_settings()
 
     def set_tab_title(self, tab, title):
@@ -2201,8 +2338,9 @@ class TwoovieApp(tk.Tk):
             txt += "  (scanned %s)" % datetime.fromtimestamp(
                 t).strftime("%Y-%m-%d %H:%M")
         if self.current and self.current.selected_count > 1:
-            txt = "%s files selected  |  %s" % (
-                fmt_count(self.current.selected_count), txt)
+            txt = "%s files selected (%s)  |  %s" % (
+                fmt_count(self.current.selected_count),
+                fmt_size(self.current.selected_size), txt)
         self.idx_lbl.config(text=txt)
 
     def recalc_folder_stats(self):
@@ -2230,6 +2368,7 @@ class TwoovieApp(tk.Tk):
         prog = self.index.progress
         if not prog["done"]:
             self._show_progress(prog["count"])
+        if not prog["done"] and not self._hover_path:
             self.status.config(
                 text="Scanning... %s files  %s"
                 % (fmt_count(prog["count"]), prog["current"][:70]))
@@ -2413,6 +2552,9 @@ INDEXING (Folders menu)
   the status bar, "Stop scan" in the menu). Rescan by hand whenever a
   folder changed -- roughly once a week is plenty.
 
+  "Ignore folder..." removes a subfolder from the index and skips it in
+  future scans; undo under "Ignored folders", then rescan.
+
 SEARCH TABS
   Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab / Ctrl+Shift+Tab cycle
   forward/backward. Each tab has a close [x] and a title taken from
@@ -2430,6 +2572,8 @@ FILTER SYNTAX (space-separated tokens, all must match; name AND path)
                  >= and <= include the date, =2024-05 = during May)
   ext:pdf        only PDF files (comma-separate for more: ext:pdf,doc)
   "two words"    quotes keep a phrase with spaces together
+  /live          exclude: leave out matches (also /"two words", /*.srt,
+                 /ext:jpg)
 
 TYPE BUTTONS (left of [+])
   Show only images, video, audio, documents or archives. Several can be
@@ -2451,6 +2595,9 @@ COLUMNS
   chunks and more appear as you scroll.
 
 ACTIONS
+  Shift+Del ................... delete selected (to Recycle Bin, asks)
+  Ctrl+Shift+T ................ reopen closed tab
+  F3 / Ctrl+L ................. jump to the filter box
   F5 .......................... rescan all folders (asks first)
   Double-click row ............ open the file
   Double-click Path column .... open Explorer with file selected
