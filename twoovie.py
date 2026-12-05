@@ -35,8 +35,8 @@ How it works
 Run it with:   python twoovie.py
 """
 
-import fnmatch
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -72,34 +72,35 @@ SETTINGS_FILE = os.path.join(_BASE_DIR, "twoovie_settings.json")
 DEFAULT_CACHE = os.path.join(_BASE_DIR, "twoovie_index.json")
 
 if IS_WIN:
-    try:
-        import ctypes
-        from ctypes import wintypes
-        _shell32 = ctypes.windll.shell32
-        _ole32 = ctypes.windll.ole32
+    import ctypes
+    from ctypes import wintypes
 
-        class _ITEMIDLIST(ctypes.Structure):
-            _fields_ = [("abID", ctypes.c_byte * 1)]
+    # Private DLL handles, so the argtypes below affect nobody else.
+    _shell32 = ctypes.WinDLL("shell32")
+    _ole32 = ctypes.WinDLL("ole32")
+    _user32 = ctypes.WinDLL("user32")
 
-        _PIDL = ctypes.POINTER(_ITEMIDLIST)
+    _ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
 
-        _SHParseDisplayName = _shell32.SHParseDisplayName
-        _SHParseDisplayName.restype = ctypes.c_long
-        _SHParseDisplayName.argtypes = [ctypes.c_wchar_p, None,
-                                        ctypes.byref(_PIDL()), 0, None]
+    _shell32.SHParseDisplayName.restype = ctypes.c_long
+    _shell32.SHParseDisplayName.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    _shell32.ILFree.restype = None
+    _shell32.ILFree.argtypes = [ctypes.c_void_p]
+    _shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+    _shell32.SHOpenFolderAndSelectItems.argtypes = [
+        ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+    _shell32.SHObjectProperties.restype = wintypes.BOOL
+    _shell32.SHObjectProperties.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p]
 
-        _ILFree = _shell32.ILFree
-        _ILFree.argtypes = [_PIDL]
-
-        _SHOpenFolderAndSelectItems = _shell32.SHOpenFolderAndSelectItems
-        _SHOpenFolderAndSelectItems.restype = ctypes.c_long
-        _SHOpenFolderAndSelectItems.argtypes = [_PIDL, wintypes.ULONG,
-                                                ctypes.c_void_p,
-                                                wintypes.LONG]
-    except Exception:          # extremely defensive; fall back to subprocess
-        _shell32 = None
+    def _com_init():
+        """Shell calls need COM on the thread that makes them."""
+        _ole32.CoInitializeEx(None, 0x2 | 0x4)   # STA, no OLE1 DDE
 else:
-    _shell32 = None
+    def _com_init():
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -151,20 +152,35 @@ def fmt_count(n):
 
 
 def fmt_age(ts):
-    """Human-readable time since `ts`: days, else hours, else minutes."""
+    """Short time since `ts`: '3d ago', else hours, else minutes."""
     if not ts:
         return "never"
     s = max(0, time.time() - ts)
-    days = int(s // 86400)
-    if days >= 1:
-        return "%d day%s ago" % (days, "s" if days != 1 else "")
-    hours = int(s // 3600)
-    if hours >= 1:
-        return "%d hour%s ago" % (hours, "s" if hours != 1 else "")
-    minutes = int(s // 60)
-    if minutes >= 1:
-        return "%d minute%s ago" % (minutes, "s" if minutes != 1 else "")
+    for unit, secs in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= secs:
+            return "%d%s ago" % (s // secs, unit)
     return "just now"
+
+
+def pad_columns(rows, measure, gap=24, right=()):
+    """Join the cells of each row into one string, padded with spaces so the
+    columns line up in a proportional font (Tk menus have no tab stops).
+    `measure(text)` returns pixels; columns listed in `right` are
+    right-aligned. Accurate to about half a space width."""
+    if not rows:
+        return []
+    space = float(max(1, measure(" ")))
+    out = [""] * len(rows)
+    start = 0                                  # pixel position of column
+    for col in range(len(rows[0])):
+        widths = [measure(r[col]) for r in rows]
+        wmax = max(widths)
+        for i, r in enumerate(rows):
+            x = start + (wmax - widths[i] if col in right else 0)
+            n = int(round((x - measure(out[i])) / space))
+            out[i] += " " * max(0, n) + r[col]
+        start += wmax + gap
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -248,10 +264,11 @@ class FileIndex(object):
                              if not under_any_root(os.path.normcase(e[1]),
                                                    roots_norm)]
 
-    def counts_for_roots(self, roots):
-        """Number of indexed files under each root."""
+    def stats_for_roots(self, roots):
+        """(number of indexed files, total bytes) under each root."""
         roots_norm = [os.path.normcase(r) for r in roots]
         counts = dict.fromkeys(roots, 0)
+        sizes = dict.fromkeys(roots, 0)
         with self._lock:
             entries = list(self._entries)
         for e in entries:
@@ -260,7 +277,8 @@ class FileIndex(object):
                 if nd == rn or nd.startswith(
                         rn if rn.endswith(os.sep) else rn + os.sep):
                     counts[r] += 1
-        return counts
+                    sizes[r] += e[4]
+        return dict((r, (counts[r], sizes[r])) for r in roots)
 
     # -- scanning -------------------------------------------------------
 
@@ -512,6 +530,23 @@ def _safe_ts(y, mo, d, hh, mm):
     return 0
 
 
+def compile_glob(pattern):
+    """Turn a wildcard token into a match function.
+
+    A token starting or ending with '*' is anchored to the whole string
+    ('*.mp3' = ends with .mp3). Wildcards only INSIDE the token ('t*st')
+    match anywhere, like a plain word, but never across a folder separator.
+    """
+    anchored = pattern.startswith("*") or pattern.endswith("*")
+    any_char = "." if anchored else r"[^\\/]"
+    body = "".join(any_char + "*" if c == "*" else
+                   any_char if c == "?" else re.escape(c)
+                   for c in pattern)
+    if anchored:
+        return re.compile(r"(?s)(?:%s)\Z" % body).match
+    return re.compile(body).search
+
+
 class Query(object):
     """Parsed query; empty query matches everything."""
 
@@ -533,7 +568,7 @@ class Query(object):
             if kind == "word":
                 self.words.append(val)
             elif kind == "glob":
-                self.globs.append(val)
+                self.globs.append(compile_glob(val))
             elif kind == "size":
                 self.sizes.append(val)
             elif kind == "date":
@@ -547,11 +582,9 @@ class Query(object):
         for w in self.words:
             if w not in name_l and w not in path_l:
                 return False
-        if self.globs and not (any(fnmatch.fnmatch(name_l, g)
-                                   for g in self.globs)
-                               or any(fnmatch.fnmatch(path_l, g)
-                                      for g in self.globs)):
-            return False
+        for g in self.globs:
+            if not (g(name_l) or g(path_l)):
+                return False
         if self.exts and ext not in self.exts:
             return False
         for op, lim in self.sizes:
@@ -591,9 +624,20 @@ def full_path(entry):
     return d + os.sep + entry[5]
 
 
+def _missing(path):
+    if os.path.exists(path):
+        return None
+    return "File not found (moved, deleted or drive not available):\n%s" % path
+
+
 def open_file(path):
+    """May block (sleeping disk): call it from a worker thread."""
     try:
+        err = _missing(path)
+        if err:
+            return err
         if IS_WIN:
+            _com_init()
             os.startfile(path)          # noqa: Windows only
         elif sys.platform == "darwin":
             subprocess.Popen(["open", path])
@@ -606,45 +650,64 @@ def open_file(path):
 
 
 def reveal_in_explorer(path):
-    """Open an Explorer window with the file selected (Windows)."""
-    if IS_WIN and _shell32 is not None:
-        try:
-            pidl = _PIDL()
-            if _SHParseDisplayName(path, None, ctypes.byref(pidl), 0,
-                                   None) == 0:
-                hr = _SHOpenFolderAndSelectItems(pidl, 0, None, 0)
-                _ILFree(pidl)
+    """Open an Explorer window with the file selected (Windows).
+    May block: call it from a worker thread."""
+    try:
+        err = _missing(path)
+        if err:
+            return err
+        if IS_WIN:
+            path = os.path.normpath(path)
+            _com_init()
+            pidl = ctypes.c_void_p()
+            if _shell32.SHParseDisplayName(path, None, ctypes.byref(pidl),
+                                           0, None) == 0:
+                hr = _shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                _shell32.ILFree(pidl)
                 if hr == 0:
                     return None
-        except Exception:
-            pass
-        try:  # fallback that always works, just flickers a window
-            subprocess.Popen(['explorer', '/select,"{}"'.format(
-                os.path.normpath(path))])
-            return None
-        except Exception as exc:
-            return str(exc)
-    # non-Windows: open the containing folder
-    d = os.path.dirname(path) or "."
-    try:
-        if sys.platform == "darwin":
+            # Fallback. One command string: a list would escape the quotes.
+            subprocess.Popen('explorer /select,"%s"' % path)
+        elif sys.platform == "darwin":
             subprocess.Popen(["open", "-R", path])
         else:
-            subprocess.Popen(["xdg-open", d])
+            subprocess.Popen(["xdg-open", os.path.dirname(path) or "."])
         return None
     except Exception as exc:
         return str(exc)
 
 
-def show_properties(path):
-    """Open the standard Windows file properties dialog."""
-    if IS_WIN:
+def show_properties(path, report):
+    """Open the standard Windows file properties dialog.
+
+    It runs on its own thread, which keeps pumping window messages so the
+    dialog stays alive and the main window never waits for the disk.
+    `report(message)` is called (from that thread) on failure.
+    """
+    if not IS_WIN:
+        report("The Properties dialog is only available on Windows.")
+        return
+
+    def run():
         try:
-            os.startfile(path, "properties")
-            return None
+            err = _missing(path)
+            if err:
+                report(err)
+                return
+            _com_init()
+            # 2 = SHOP_FILEPATH
+            if not _shell32.SHObjectProperties(None, 2,
+                                               os.path.normpath(path), None):
+                report("Could not open the properties of:\n%s" % path)
+                return
+            msg = wintypes.MSG()
+            while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _user32.TranslateMessage(ctypes.byref(msg))
+                _user32.DispatchMessageW(ctypes.byref(msg))
         except Exception as exc:
-            return str(exc)
-    return "The Properties dialog is only available on Windows."
+            report(str(exc))
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def delete_to_trash(path):
@@ -708,7 +771,8 @@ def derive_title(text):
 
 
 class TabBar(tk.Frame):
-    """Browser-like tab strip: clickable title + [x] inside each tab."""
+    """Browser-like tab strip: clickable title + [x] inside each tab.
+    When the tabs don't fit, two arrow buttons on the right scroll them."""
 
     BG = "#c4c4c4"
     BG_SEL = "#f6f6f6"
@@ -717,9 +781,32 @@ class TabBar(tk.Frame):
         tk.Frame.__init__(self, master, bg=self.BG)
         self.app = app
         self.buttons = {}          # tab -> (frame, label, close)
+        self.selected = None
+        self.offset = 0            # pixels scrolled to the left
+        self._pending = None
+        self._reveal = False
+
+        self.arrows = tk.Frame(self, bg=self.BG)
+        self.btn_left = tk.Button(self.arrows, text="\u25c0", takefocus=0,
+                                  padx=2, pady=0,
+                                  command=lambda: self.scroll(-1))
+        self.btn_right = tk.Button(self.arrows, text="\u25b6", takefocus=0,
+                                   padx=2, pady=0,
+                                   command=lambda: self.scroll(1))
+        self.btn_left.pack(side="left", fill="y")
+        self.btn_right.pack(side="left", fill="y")
+
+        self.view = tk.Canvas(self, bg=self.BG, height=24, width=1,
+                              highlightthickness=0, borderwidth=0)
+        self.view.pack(side="left", fill="x", expand=True)
+        self.strip = tk.Frame(self.view, bg=self.BG)
+        self.win = self.view.create_window(0, 0, window=self.strip,
+                                           anchor="nw")
+        self.view.bind("<Configure>", lambda e: self._schedule(True))
+        self.strip.bind("<Configure>", lambda e: self._schedule(False))
 
     def add(self, tab):
-        f = tk.Frame(self, bg=self.BG)
+        f = tk.Frame(self.strip, bg=self.BG)
         lbl = tk.Label(f, text=" New tab ", bg=self.BG, fg="#111",
                        padx=6, pady=2)
         x = tk.Label(f, text="\u2715", bg=self.BG, fg="#555",
@@ -732,13 +819,74 @@ class TabBar(tk.Frame):
         x.bind("<Enter>", lambda e: x.config(fg="#000"))
         x.bind("<Leave>", lambda e: x.config(fg="#555"))
         self.buttons[tab] = (f, lbl, x)
+        self._schedule(False)
+
+    # -- scrolling ---------------------------------------------------------
+
+    def _schedule(self, reveal):
+        """Re-layout once Tk is idle; `reveal` = bring selection into view."""
+        self._reveal = self._reveal or reveal
+        if self._pending is None:
+            self._pending = self.after_idle(self._layout)
+
+    def _spans(self):
+        """(left, right) pixel positions of the tabs, left to right."""
+        return sorted((f.winfo_x(), f.winfo_x() + f.winfo_width())
+                      for f, _l, _x in self.buttons.values())
+
+    def _layout(self):
+        self.update_idletasks()
+        self._pending = None
+        reveal, self._reveal = self._reveal, False
+        total = self.strip.winfo_reqwidth()
+        self.view.config(height=self.strip.winfo_reqheight())
+        overflow = total > self.winfo_width() > 1
+        if overflow and not self.arrows.winfo_manager():
+            self.arrows.pack(side="right", fill="y", before=self.view)
+            self.update_idletasks()
+        elif not overflow and self.arrows.winfo_manager():
+            self.arrows.pack_forget()
+            self.update_idletasks()
+        width = self.view.winfo_width()
+        if reveal and self.selected in self.buttons:
+            f = self.buttons[self.selected][0]
+            left, right = f.winfo_x(), f.winfo_x() + f.winfo_width()
+            if right - self.offset > width:
+                self.offset = right - width
+            if left < self.offset:
+                self.offset = left
+        self._move(self.offset)
+
+    def _move(self, offset):
+        limit = max(0, self.strip.winfo_reqwidth() - self.view.winfo_width())
+        self.offset = max(0, min(offset, limit))
+        self.view.coords(self.win, -self.offset, 0)
+        self.btn_left.config(state="normal" if self.offset > 0
+                             else "disabled")
+        self.btn_right.config(state="normal" if self.offset < limit
+                              else "disabled")
+
+    def scroll(self, step):
+        """Reveal the next hidden tab on the left (-1) or right (+1)."""
+        width = self.view.winfo_width()
+        if step < 0:
+            hidden = [l for l, r in self._spans() if l < self.offset]
+            if hidden:
+                self._move(hidden[-1])
+        else:
+            hidden = [r for l, r in self._spans() if r > self.offset + width]
+            if hidden:
+                self._move(hidden[0] - width)
 
     def set_title(self, tab, title):
         btns = self.buttons.get(tab)
         if btns:
             btns[1].config(text=" %s " % title)
+            self._schedule(tab is self.selected)
 
     def mark(self, tab):
+        self.selected = tab
+        self._schedule(True)
         for t, (f, lbl, x) in self.buttons.items():
             bg = self.BG_SEL if t is tab else self.BG
             f.config(bg=bg)
@@ -749,6 +897,7 @@ class TabBar(tk.Frame):
         btns = self.buttons.pop(tab, None)
         if btns:
             btns[0].destroy()
+            self._schedule(False)
 
 
 class SearchTab(ttk.Frame):
@@ -798,7 +947,16 @@ class SearchTab(ttk.Frame):
         anchors = {"name": "w", "path": "w", "type": "w", "size": "e",
                    "date": "w"}
         f = tkfont.nametofont("TkDefaultFont")
-        self._date_w = f.measure("2026-08-25") + 30
+        hfont = tkfont.nametofont("TkDefaultFont")
+        try:
+            hfont = tkfont.nametofont("TkHeadingFont").copy()
+            hfont.config(weight="bold")
+        except tk.TclError:
+            pass
+        # Widest of the cell text and the (bold, sorted) header, plus padding.
+        self._date_w = max(f.measure("2026-08-25"),
+                           hfont.measure("Date \u25bc")) + 12
+        self._type_head_w = hfont.measure("Type \u25bc") + 8
         try:
             hf = tkfont.nametofont("TkHeadingFont").copy()
             hf.config(weight="bold")
@@ -957,10 +1115,13 @@ class SearchTab(ttk.Frame):
                     w = lw
             return min(w, cap)
 
-        w_type = content_w("type", f.measure("wxyz") + 36)
+        w_type = self._type_head_w
+        for e in rows:
+            w_type = max(w_type, f.measure(COL_VALUE["type"](e)) + 12)
+        w_type = min(w_type, f.measure("(none)") + 12)
         w_size = content_w("size", f.measure("1009 MB") + 30)
         w_date = self._date_w
-        remaining = total - w_type - w_size - w_date - 8
+        remaining = total - w_type - w_size - w_date - 2
         if remaining < 160:
             half = max(60, remaining // 2)
             self.tree.column("name", width=half, stretch=False)
@@ -981,6 +1142,9 @@ class SearchTab(ttk.Frame):
         treated as a manual resize (stops auto-fitting for this tab)."""
         f = tkfont.nametofont("TkDefaultFont")
         caps = {"name": 420, "path": 800, "type": 70, "size": 90}
+        if only == "date":
+            self.tree.column("date", width=self._date_w)
+            return
         cols = (only,) if only else ("name", "path", "type", "size")
         rows = self.view[:400]
         for col in cols:
@@ -1042,25 +1206,18 @@ class SearchTab(ttk.Frame):
         path = full_path(entry)
         col = self.tree.identify_column(event.x)
         if col == "#2":                       # Path column -> reveal
-            err = reveal_in_explorer(path)
+            self.app.run_shell(reveal_in_explorer, path)
         else:
-            err = open_file(path)
-        if err:
-            messagebox.showerror(APP_TITLE, err)
+            self.app.run_shell(open_file, path)
 
     def on_open(self, _event=None):
         for e in self.selected_entries():
-            err = open_file(full_path(e))
-            if err:
-                messagebox.showerror(APP_TITLE, err)
-                break
+            self.app.run_shell(open_file, full_path(e))
 
     def on_reveal(self, _event=None):
         sel = self.selected_entries()
         if sel:
-            err = reveal_in_explorer(full_path(sel[0]))
-            if err:
-                messagebox.showerror(APP_TITLE, err)
+            self.app.run_shell(reveal_in_explorer, full_path(sel[0]))
 
     def on_copy_paths(self, _event=None):
         sel = self.selected_entries()
@@ -1118,9 +1275,7 @@ class SearchTab(ttk.Frame):
         sel = self.selected_entries()
         if not sel:
             return
-        err = show_properties(full_path(sel[0]))
-        if err:
-            messagebox.showerror(APP_TITLE, err)
+        show_properties(full_path(sel[0]), self.app.report_error)
 
     def _copy_folder(self):
         sel = self.selected_entries()
@@ -1148,7 +1303,7 @@ class SearchTab(ttk.Frame):
         if removed:
             self.app.index.remove_under(list(removed))
             self.apply_filter(force=True)
-            self.app.recalc_folder_counts()
+            self.app.recalc_folder_stats()
             self.app.update_index_label()
 
 
@@ -1161,7 +1316,8 @@ class TwoovieApp(tk.Tk):
         self.index = FileIndex()
         self.stop_flag = _Flag()
         self.folders = []          # [{"path": str, "name": str}, ...]
-        self.folder_counts = {}
+        self.folder_stats = {}     # path -> (file count, total bytes)
+        self._ui_queue = queue.Queue()   # calls from worker threads
         self.search_tabs = []
         self.current = None
         self.last_scan_roots = []
@@ -1181,6 +1337,7 @@ class TwoovieApp(tk.Tk):
             pass
         self.bind_all("<F5>", lambda e: self.rescan_all())
         self._poll_id = self.after(400, self._poll_progress)
+        self._drain_ui_queue()
 
     # -- UI skeleton ----------------------------------------------------
 
@@ -1220,7 +1377,18 @@ class TwoovieApp(tk.Tk):
         if not self.folders:
             m.add_command(label="(no folders indexed yet)",
                           state="disabled")
+        rows = []
         for fo in self.folders:
+            stats = self.folder_stats.get(fo["path"])
+            rows.append((
+                fo["name"],
+                fmt_count(stats[0]) if stats else "?",
+                fmt_size(stats[1]) if stats else "?",
+                "scanned %s" % fmt_age(fo.get("last_scan"))
+                if fo.get("last_scan") else "never scanned"))
+        labels = pad_columns(rows, tkfont.nametofont("TkMenuFont").measure,
+                             right=(1, 2))
+        for fo, label in zip(self.folders, labels):
             sub = tk.Menu(m, tearoff=0)
             sub.add_command(label="Rescan",
                             command=lambda p=fo["path"]: self.scan([p]))
@@ -1228,11 +1396,6 @@ class TwoovieApp(tk.Tk):
                             command=lambda f=fo: self.rename_folder(f))
             sub.add_command(label="Remove",
                             command=lambda f=fo: self.remove_folder(f))
-            count = self.folder_counts.get(fo["path"])
-            label = "%s  (%s, last scan: %s)" % (
-                fo["name"],
-                fmt_count(count) if count is not None else "?",
-                fmt_age(fo.get("last_scan")))
             m.add_cascade(label=label, menu=sub)
         m.add_separator()
         m.add_command(label="Add folder to index...", command=self.add_folder)
@@ -1291,7 +1454,7 @@ class TwoovieApp(tk.Tk):
             return
         self.folders.remove(fo)
         self.index.remove_under([fo["path"]])
-        self.recalc_folder_counts()
+        self.recalc_folder_stats()
         self.save_settings()
         self.update_index_label()
         for tab in self.search_tabs:
@@ -1351,7 +1514,7 @@ class TwoovieApp(tk.Tk):
                     if os.path.normcase(fo["path"]) == os.path.normcase(r):
                         fo["last_scan"] = now
             self.save_settings()
-        self.recalc_folder_counts()
+        self.recalc_folder_stats()
         self.update_index_label()
         if err:
             self.status.config(text="Scan error: %s (%s files indexed)"
@@ -1400,7 +1563,11 @@ class TwoovieApp(tk.Tk):
         self.search_tabs.remove(tab)
         self.tabbar.remove(tab)
         tab.destroy()
-        self.select_tab(self.search_tabs[max(0, i - 1)])
+        if tab is self.current:
+            # the tab that was to the right, else the new last one
+            self.select_tab(self.search_tabs[min(i, len(self.search_tabs) - 1)])
+        else:
+            self.update_status()
         self.save_settings()
 
     def set_tab_title(self, tab, title):
@@ -1428,8 +1595,8 @@ class TwoovieApp(tk.Tk):
                 t).strftime("%Y-%m-%d %H:%M")
         self.idx_lbl.config(text=txt)
 
-    def recalc_folder_counts(self):
-        self.folder_counts = self.index.counts_for_roots(
+    def recalc_folder_stats(self):
+        self.folder_stats = self.index.stats_for_roots(
             [fo["path"] for fo in self.folders])
 
     def refresh_all_tabs(self):
@@ -1442,7 +1609,7 @@ class TwoovieApp(tk.Tk):
             with self.index._lock:
                 self.index._entries = []
             self.index.last_scan_time = None
-            self.recalc_folder_counts()
+            self.recalc_folder_stats()
             self.refresh_all_tabs()
 
     # -- progress polling -------------------------------------------------
@@ -1472,7 +1639,7 @@ class TwoovieApp(tk.Tk):
             if os.path.exists(DEFAULT_CACHE):
                 n = self.index.load_cache(DEFAULT_CACHE)
         if n:
-            self.recalc_folder_counts()
+            self.recalc_folder_stats()
         queries = self.settings.get("tab_queries", [])
         if isinstance(queries, dict):
             queries = list(queries.values())
@@ -1516,7 +1683,33 @@ class TwoovieApp(tk.Tk):
     # -- thread-safe UI calls ---------------------------------------------
 
     def ui_threadsafe(self, fn):
-        self.after(0, fn)
+        # Worker threads must not touch Tk at all, not even after().
+        self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self):
+        self.after(100, self._drain_ui_queue)
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            fn()
+
+    def report_error(self, message):
+        """Show an error box; safe to call from any thread."""
+        self.ui_threadsafe(
+            lambda: messagebox.showerror(APP_TITLE, message))
+
+    def run_shell(self, action, path):
+        """Run open/reveal off the UI thread. A sleeping disk can block the
+        Windows shell for seconds, and doing that on the UI thread crashed
+        the app when it was clicked in the meantime."""
+        def work():
+            err = action(path)
+            if err:
+                self.report_error(err)
+        self.set_status_temp("Opening %s ..." % path)
+        threading.Thread(target=work, daemon=True).start()
 
 
 class WinState(object):
@@ -1561,8 +1754,8 @@ twoovie - quick reference
 
 INDEXING (Folders menu)
   "Add folder to index..." picks a folder or drive, asks for a display
-  name and scans it right away (subfolders included). Every indexed
-  folder is listed in the Folders menu with its file count; each has
+  name and scans it right away (subfolders included). The Folders menu
+  lists every folder with file count, size and scan age; each has
   Rescan / Rename / Remove. Scans run in the background (progress in
   the status bar, "Stop scan" in the menu). Rescan by hand whenever a
   folder changed -- roughly once a week is plenty.
@@ -1571,12 +1764,14 @@ SEARCH TABS
   Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab / Ctrl+Shift+Tab cycle
   forward/backward. Each tab has a close [x] and a title taken from
   its search text; the [+] button right of the filter line also opens
-  a tab. Type in the filter box -- results update instantly, and the
+  a tab. Arrow buttons appear when the tabs don't fit.
+  Type in the filter box -- results update instantly, and the
   status line shows how many files each tab found.
 
 FILTER SYNTAX (space-separated tokens, all must match; name AND path)
   foo bar        name or path contains 'foo' AND 'bar'
-  *.mp3          wildcard match on name or path
+  *.mp3          ends with .mp3 (* at either end matches the whole string)
+  t*st           wildcard inside a word: matches anywhere
   >3mb  <100kb   file size filters (b kb mb gb tb)
   >2024-05-01    modified-date filter (also: <2020, =2024-05)
   ext:pdf        only PDF files (comma-separate for more: ext:pdf,doc)

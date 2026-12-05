@@ -13,10 +13,10 @@ entirely from RAM; no background indexing, no waiting.
 |---|---|
 | Instant search while you type | type in the **Filter** box of any tab; matches against **file name AND full path** (`blob` finds `C:\blobfolder\somefile.bla`) |
 | Index folders or whole drives | **Folders** menu → *Add folder to index...* → pick a display name → it scans right away (subfolders included) |
-| Folder overview | the **Folders** menu lists every indexed folder with its display name, **file count** and **last scan time** (days → hours → minutes); each folder has *Rescan / Rename / Remove* |
+| Folder overview | the **Folders** menu lists every indexed folder with its display name, **file count**, **size** and **scan age** (`3d`, `5h`, `24m`); each folder has *Rescan / Rename / Remove* |
 | Non-blocking scans | scanning runs in a background thread with a progress bar in the status bar; **Stop scan** stays available; the UI stays usable |
 | Scan results stay put | a finished scan does **not** refresh existing results — they update when you change the tab's search input |
-| Browser-style tabs | title derived from the search text, **[x]** close button inside each tab, **Ctrl+T** new tab, **[+]** button right of the filter line, **Ctrl+Tab** / **Ctrl+Shift+Tab** cycle forward/backward |
+| Browser-style tabs | title derived from the search text, **[x]** close button inside each tab, **Ctrl+T** new tab, **[+]** button right of the filter line, **Ctrl+Tab** / **Ctrl+Shift+Tab** cycle forward/backward; arrow buttons scroll the tabs when they don't fit; closing the active tab moves to the one on its right |
 | Session restore | tabs, their search texts, folders and window size are saved across runs |
 | Sorting | click a header: **ascending → descending → neutral** (three-state); the active header is **bold** (brackets on older Tk) with a ▲/▼ arrow; **size sorts numerically** (`1 GB` > `9 MB`) |
 | Smart columns | always fit the window width (no horizontal scrollbar; window resizes refit the active tab; file name prioritized over path; type/size/date have tight fixed maximums). Exception: once you drag a separator yourself, the tab keeps your manual widths. Date is fixed-width `YYYY-MM-DD` (file's last change); sizes in B/KB/MB/GB at 1024 steps (`9.4 MB`, `12 MB`) |
@@ -34,7 +34,8 @@ Paths always use standard Windows backslashes.
 
 ```
 report 2024            name or path contains "report" AND "2024"
-*.flac                 wildcard (glob) match on name or path
+*.flac                 ends with .flac (* at either end matches the whole string)
+t*st                   wildcard inside a word: matches anywhere in name or path
 >3mb  <100kb           size filters (b kb mb gb tb)
 >2024-05-01  <2020     modified-date filters (ISO dates)
 ext:mp3,flac           only these extensions
