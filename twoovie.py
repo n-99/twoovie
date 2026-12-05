@@ -91,6 +91,7 @@ if IS_WIN:
     _shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
     _shell32.SHOpenFolderAndSelectItems.argtypes = [
         ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+    _shell32.SHFileOperationW.argtypes = [ctypes.c_void_p]
     _shell32.SHObjectProperties.restype = wintypes.BOOL
     _shell32.SHObjectProperties.argtypes = [
         wintypes.HWND, wintypes.DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p]
@@ -263,6 +264,13 @@ class FileIndex(object):
             self._entries = [e for e in self._entries
                              if not under_any_root(os.path.normcase(e[1]),
                                                    roots_norm)]
+
+    def remove_files(self, paths):
+        """Drop single files from the index."""
+        gone = set(os.path.normcase(p) for p in paths)
+        with self._lock:
+            self._entries = [e for e in self._entries
+                             if os.path.normcase(full_path(e)) not in gone]
 
     def stats_for_roots(self, roots):
         """(number of indexed files, total bytes) under each root."""
@@ -710,24 +718,87 @@ def show_properties(path, report):
     threading.Thread(target=run, daemon=True).start()
 
 
-def delete_to_trash(path):
-    """Move to Recycle Bin via PowerShell; fall back to permanent delete."""
-    if IS_WIN:
+def _recycle_bin_refusal(path):
+    """Why Windows would NOT keep this file in the Recycle Bin (it would
+    delete it for good instead), or None if the bin will take it."""
+    import winreg
+    if len(path) >= 260:
+        return "path is too long for the Recycle Bin"
+    drive = os.path.splitdrive(path)[0] + "\\"
+    kernel32 = ctypes.WinDLL("kernel32")
+    if kernel32.GetDriveTypeW(drive) != 3:          # 3 = local fixed disk
+        return "network or removable drive, no Recycle Bin"
+
+    explorer = r"Software\Microsoft\Windows\CurrentVersion"
+
+    def reg(root, key, value):
         try:
-            cmd = ("$sh=New-Object -ComObject Shell.Application;"
-                   "$f=$sh.Namespace(0).ParseName('%s');"
-                   "if($f){$f.InvokeVerb('delete')}"
-                   % path.replace("'", "''"))
-            r = subprocess.call(["powershell", "-NoProfile", "-Command", cmd])
-            if r == 0:
-                return not os.path.exists(path)
-        except Exception:
-            pass
+            with winreg.OpenKey(root, explorer + key) as k:
+                return winreg.QueryValueEx(k, value)[0]
+        except FileNotFoundError:
+            return None
+
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        if reg(root, r"\Policies\Explorer", "NoRecycleFiles"):
+            return "the Recycle Bin is disabled by a system policy"
+    buf = ctypes.create_unicode_buffer(64)
+    if not kernel32.GetVolumeNameForVolumeMountPointW(drive, buf, len(buf)):
+        return "cannot check the Recycle Bin of this drive"
+    guid = buf.value[buf.value.index("{"):].rstrip("\\")
+    key = r"\Explorer\BitBucket\Volume" + "\\" + guid
+    if reg(winreg.HKEY_CURRENT_USER, key, "NukeOnDelete"):
+        return "the Recycle Bin is switched off for this drive"
+    max_mb = reg(winreg.HKEY_CURRENT_USER, key, "MaxCapacity")
+    if max_mb is not None and os.path.getsize(path) > max_mb * 1024 * 1024:
+        return "file is larger than the Recycle Bin of this drive"
+    return None
+
+
+def delete_to_trash(path):
+    """Move one file to the Recycle Bin. NEVER deletes permanently: if the
+    bin can't take the file, it stays where it is.
+    Returns None on success, else the reason. Call from a worker thread."""
     try:
-        os.remove(path)
-        return True
-    except Exception:
-        return False
+        err = _missing(path)
+        if err:
+            return "file not found"
+        if not IS_WIN:
+            if subprocess.call(["gio", "trash", "--", path]) != 0:
+                return "could not move it to the trash"
+            return None
+
+        path = os.path.abspath(path)
+        why = _recycle_bin_refusal(path)
+        if why:
+            return why
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            if ctypes.sizeof(ctypes.c_void_p) == 4:
+                _pack_ = 1                       # as in shellapi.h
+            _fields_ = [("hwnd", wintypes.HWND),
+                        ("wFunc", wintypes.UINT),
+                        ("pFrom", ctypes.c_void_p),
+                        ("pTo", ctypes.c_void_p),
+                        ("fFlags", wintypes.WORD),
+                        ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p),
+                        ("lpszProgressTitle", ctypes.c_wchar_p)]
+
+        names = ctypes.create_unicode_buffer(path + "\0")  # double NUL
+        op = SHFILEOPSTRUCTW()
+        op.wFunc = 3                                       # FO_DELETE
+        op.pFrom = ctypes.addressof(names)
+        # ALLOWUNDO (= Recycle Bin) | NOCONFIRMATION (we already asked)
+        # | NOERRORUI | WANTNUKEWARNING (last safety net: Windows asks
+        # before it would ever delete permanently)
+        op.fFlags = 0x0040 | 0x0010 | 0x0400 | 0x4000
+        _com_init()
+        rc = _shell32.SHFileOperationW(ctypes.byref(op))
+        if rc or op.fAnyOperationsAborted or os.path.exists(path):
+            return "Windows could not move it to the Recycle Bin"
+        return None
+    except Exception as exc:
+        return str(exc)
 
 
 def copy_to_clipboard(widget, text):
@@ -1284,27 +1355,21 @@ class SearchTab(ttk.Frame):
             self.app.set_status_temp("Copied folder path to clipboard")
 
     def _delete(self):
-        sel = self.selected_entries()
-        if not sel:
+        paths = [full_path(e) for e in self.selected_entries()]
+        if not paths:
             return
-        names = "\n".join(full_path(e) for e in sel[:10])
-        if len(sel) > 10:
-            names += "\n... (%d total)" % len(sel)
+        what = ("'%s'" % os.path.basename(paths[0]) if len(paths) == 1
+                else "%d files" % len(paths))
+        listing = "\n".join(paths[:10])
+        if len(paths) > 10:
+            listing += "\n... (%d total)" % len(paths)
         if not messagebox.askyesno(
                 APP_TITLE,
-                "Move %d file(s) to the Recycle Bin?\n\n%s"
-                % (len(sel), names)):
+                "Are you sure about deleting %s?\n\n%s\n\n"
+                "(Moves to the Recycle Bin.)" % (what, listing),
+                icon="warning", default="no"):
             return
-        removed = set()
-        for e in sel:
-            p = full_path(e)
-            if delete_to_trash(p):
-                removed.add(p)
-        if removed:
-            self.app.index.remove_under(list(removed))
-            self.apply_filter(force=True)
-            self.app.recalc_folder_stats()
-            self.app.update_index_label()
+        self.app.delete_files(paths)
 
 
 class TwoovieApp(tk.Tk):
@@ -1700,6 +1765,30 @@ class TwoovieApp(tk.Tk):
         self.ui_threadsafe(
             lambda: messagebox.showerror(APP_TITLE, message))
 
+    def delete_files(self, paths):
+        """Recycle already-confirmed files on a worker thread."""
+        def work():
+            results = [(p, delete_to_trash(p)) for p in paths]
+            self.ui_threadsafe(lambda: self._delete_done(results))
+        self.set_status_temp("Moving to the Recycle Bin ...")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _delete_done(self, results):
+        removed = [p for p, why in results if not why]
+        failed = ["%s\n    (%s)" % (p, why) for p, why in results if why]
+        if removed:
+            self.index.remove_files(removed)
+            if not self.index.is_scanning():
+                self.index.save_cache(self.index.cache_path)
+            self.recalc_folder_stats()
+            self.update_index_label()
+            self.current.apply_filter(force=True)
+        if failed:
+            more = "\n... (%d total)" % len(failed) if len(failed) > 10 else ""
+            messagebox.showwarning(
+                APP_TITLE, "Not deleted:\n\n%s%s"
+                % ("\n".join(failed[:10]), more))
+
     def run_shell(self, action, path):
         """Run open/reveal off the UI thread. A sleeping disk can block the
         Windows shell for seconds, and doing that on the UI thread crashed
@@ -1797,6 +1886,8 @@ ACTIONS
   Enter ....................... open selected
   Alt+Enter / right-click ..... reveal, copy names/paths, Properties,
                                 delete to Recycle Bin
+  Deleting always asks first and is never permanent: files the Recycle
+  Bin can't take (e.g. network drives) are left alone.
 """
 
 

@@ -22,7 +22,7 @@ entirely from RAM; no background indexing, no waiting.
 | Smart columns | always fit the window width (no horizontal scrollbar; window resizes refit the active tab; file name prioritized over path; type/size/date have tight fixed maximums). Exception: once you drag a separator yourself, the tab keeps your manual widths. Date is fixed-width `YYYY-MM-DD` (file's last change); sizes in B/KB/MB/GB at 1024 steps (`9.4 MB`, `12 MB`) |
 | No result cap | every match is reachable — results render in chunks and more rows appear as you scroll, so typing stays instant even with 100,000+ matches |
 | Status line | shows how many files **each tab** found, plus the total index size |
-| Right-click menu | *Copy file names*, *Copy file names with paths*, *Properties* (Windows dialog), open, reveal in Explorer, delete to Recycle Bin |
+| Right-click menu | *Copy file names*, *Copy file names with paths*, *Properties* (Windows dialog), open, reveal in Explorer, delete to Recycle Bin (asks first; never deletes permanently, so files on drives without a Recycle Bin are left alone) |
 | Open actions | double-click a row opens the file; double-click the **Path** column opens Explorer with the file selected |
 
 ## Filter syntax (foobar2000 quick-search style)
