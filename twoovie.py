@@ -1,0 +1,1622 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+twoovie - a foobar2000-style instant file search tool.
+
+Target platform : Windows 7 SP1 + Python 3.8.x (also runs on Linux/macOS).
+Dependencies    : NONE beyond the Python standard library (Tkinter is
+                  bundled with the official python.org Windows installer --
+                  make sure "tcl/tk and IDLE" was ticked during install).
+
+How it works
+------------
+* "Folders" menu: add a folder or drive (subfolders included, recursive)
+  and give it a display name. Every indexed folder shows up in the menu
+  with its current file count. Scans are manual and run in a background
+  thread (non-blocking, progress in the status bar, Stop available).
+* The index is cached to disk next to the program, so the next start is
+  instant. Rescan by hand whenever a folder changed (roughly once a week).
+* Each search tab has ONE filter line directly above the results list
+  (with a [+] button on its right that opens another tab). Results update
+  while you type and match against file name AND full path, so "blob"
+  finds C:\\blobfolder\\somefile.bla. A finished scan does NOT refresh
+  existing results until you change the tab's search input.
+* Tabs work like browser tabs: title derived from the search text, an [x]
+  close button inside the tab, Ctrl+T opens a new one, Ctrl+Tab /
+  Ctrl+Shift+Tab cycle forward/backward. Tabs are saved across sessions.
+* Double-click a row -> open the file with its associated program.
+* Double-click the Path column -> open Explorer with the file selected.
+* Right-click: copy file names / names with paths, Windows Properties
+  dialog, reveal in Explorer, delete to Recycle Bin.
+* Click a column header to sort: ascending -> descending -> neutral
+  (three-state). The active header shows an up/down arrow. Size sorts
+  numerically ("1 GB" > "9 MB"), never alphanumerically.
+
+Run it with:   python twoovie.py
+"""
+
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import font as tkfont
+
+APP_TITLE = "twoovie"
+APP_VERSION = "1.0"
+CHUNK = 2000             # rows appended per lazy-load step (no hard cap)
+
+IS_WIN = (sys.platform == "win32")
+
+
+def _writable_dir():
+    """Directory for the settings/index files: next to the program if that
+    is writable (e.g. the EXE's folder), otherwise the user's home."""
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    if os.access(base, os.W_OK):
+        return base
+    return os.path.expanduser("~")
+
+
+_BASE_DIR = _writable_dir()
+SETTINGS_FILE = os.path.join(_BASE_DIR, "twoovie_settings.json")
+DEFAULT_CACHE = os.path.join(_BASE_DIR, "twoovie_index.json")
+
+if IS_WIN:
+    try:
+        import ctypes
+        from ctypes import wintypes
+        _shell32 = ctypes.windll.shell32
+        _ole32 = ctypes.windll.ole32
+
+        class _ITEMIDLIST(ctypes.Structure):
+            _fields_ = [("abID", ctypes.c_byte * 1)]
+
+        _PIDL = ctypes.POINTER(_ITEMIDLIST)
+
+        _SHParseDisplayName = _shell32.SHParseDisplayName
+        _SHParseDisplayName.restype = ctypes.c_long
+        _SHParseDisplayName.argtypes = [ctypes.c_wchar_p, None,
+                                        ctypes.byref(_PIDL()), 0, None]
+
+        _ILFree = _shell32.ILFree
+        _ILFree.argtypes = [_PIDL]
+
+        _SHOpenFolderAndSelectItems = _shell32.SHOpenFolderAndSelectItems
+        _SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        _SHOpenFolderAndSelectItems.argtypes = [_PIDL, wintypes.ULONG,
+                                                ctypes.c_void_p,
+                                                wintypes.LONG]
+    except Exception:          # extremely defensive; fall back to subprocess
+        _shell32 = None
+else:
+    _shell32 = None
+
+
+# ---------------------------------------------------------------------------
+# Sorting / formatting helpers
+# ---------------------------------------------------------------------------
+
+_NUM_RE = re.compile(r"(\d+)")
+
+
+def natural_key(s):
+    """Sort key giving natural order: 'file2' before 'file10'."""
+    parts = _NUM_RE.split(str(s))
+    out = []
+    for p in parts:
+        if not p:
+            continue
+        if p.isdigit():
+            out.append((1, int(p), ""))
+        else:
+            out.append((0, 0, p.lower()))
+    return out
+
+
+def fmt_size(n):
+    """Human-readable B/KB/MB/GB/TB, switching at 1024. One decimal place
+    below 10 (e.g. '9.4 MB'), but a trailing '.0' is left out ('12 MB')."""
+    step = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if step < 1024.0 or unit == "TB":
+            if unit == "B":
+                return "%d B" % int(step)
+            if step >= 10:
+                return "%d %s" % (round(step), unit)
+            s = "%.1f %s" % (step, unit)
+            return s.replace(".0 ", " ", 1)
+        step /= 1024.0
+    return "%d B" % n
+
+
+def fmt_date(ts):
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
+        return "?"
+
+
+def fmt_count(n):
+    return "{:,}".format(n)
+
+
+def fmt_age(ts):
+    """Human-readable time since `ts`: days, else hours, else minutes."""
+    if not ts:
+        return "never"
+    s = max(0, time.time() - ts)
+    days = int(s // 86400)
+    if days >= 1:
+        return "%d day%s ago" % (days, "s" if days != 1 else "")
+    hours = int(s // 3600)
+    if hours >= 1:
+        return "%d hour%s ago" % (hours, "s" if hours != 1 else "")
+    minutes = int(s // 60)
+    if minutes >= 1:
+        return "%d minute%s ago" % (minutes, "s" if minutes != 1 else "")
+    return "just now"
+
+
+# ---------------------------------------------------------------------------
+# Tiny JSON persistence (settings + optional index cache).
+# JSON avoids any dependency on sqlite3 being compiled into old Python builds.
+# ---------------------------------------------------------------------------
+
+def load_json(path):
+    try:
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_json(path, obj):
+    try:
+        import json
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# The file index (built by a background scan thread)
+# ---------------------------------------------------------------------------
+
+def under_any_root(dirpath_norm, roots_norm):
+    """True if dirpath_norm equals one of roots_norm or lies below it."""
+    for r in roots_norm:
+        if dirpath_norm == r:
+            return True
+        prefix = r if r.endswith(os.sep) else r + os.sep
+        if dirpath_norm.startswith(prefix):
+            return True
+    return False
+
+
+class FileIndex(object):
+    """In-memory sequence of tuples:
+        (name_lower, dirpath, ext_lower, mtime, size, name_display)
+    Tuples keep memory low even for millions of files.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = []
+        self._scanning = False
+        self.progress = {"current": "", "count": 0, "done": True}
+        self.last_roots = []
+        self.last_scan_time = None
+        self.last_error = None
+        self.cache_path = DEFAULT_CACHE
+        self.cache_enabled = True
+
+    # -- accessors ------------------------------------------------------
+
+    @property
+    def count(self):
+        with self._lock:
+            return len(self._entries)
+
+    def is_scanning(self):
+        return self._scanning
+
+    def snapshot(self):
+        """Return a stable list to iterate over during filtering."""
+        with self._lock:
+            return self._entries
+
+    def remove_under(self, roots):
+        """Drop every entry inside the given roots (folder removal)."""
+        roots_norm = [os.path.normcase(r) for r in roots]
+        with self._lock:
+            self._entries = [e for e in self._entries
+                             if not under_any_root(os.path.normcase(e[1]),
+                                                   roots_norm)]
+
+    def counts_for_roots(self, roots):
+        """Number of indexed files under each root."""
+        roots_norm = [os.path.normcase(r) for r in roots]
+        counts = dict.fromkeys(roots, 0)
+        with self._lock:
+            entries = list(self._entries)
+        for e in entries:
+            nd = os.path.normcase(e[1])
+            for r, rn in zip(roots, roots_norm):
+                if nd == rn or nd.startswith(
+                        rn if rn.endswith(os.sep) else rn + os.sep):
+                    counts[r] += 1
+        return counts
+
+    # -- scanning -------------------------------------------------------
+
+    def start_scan(self, roots, recursive=True, follow_links=False,
+                   excludes=(), stop_flag=None, on_done=None):
+        if self._scanning or not roots:
+            return False
+        self._scanning = True
+        self.last_roots = list(roots)
+        self.last_error = None
+        self.progress = {"current": "starting...", "count": 0, "done": False}
+
+        def _wrapped(count, err):
+            # Auto-save the index cache once the scan finished (worker
+            # thread -- file IO here is safe, GUI updates are in on_done).
+            try:
+                if count and self.cache_path and self.cache_enabled:
+                    self.save_cache(self.cache_path)
+            except Exception:
+                pass
+            if on_done:
+                on_done(count, err)
+
+        th = threading.Thread(
+            target=self._scan_worker,
+            args=(list(roots), recursive, follow_links,
+                  tuple(e.lower() for e in excludes), stop_flag, _wrapped),
+            daemon=True)
+        th.start()
+        return True
+
+    def _scan_worker(self, roots, recursive, follow_links, excludes,
+                     stop_flag, on_done):
+        # Merge into the existing index so folders scanned at different
+        # times are all kept; a re-scan of a folder replaces that folder's
+        # entries INCLUDING everything in its subfolders.
+        with self._lock:
+            old = self._entries
+        roots_norm = [os.path.normcase(r) for r in roots]
+        entries = [e for e in old
+                   if not under_any_root(os.path.normcase(e[1]), roots_norm)]
+        del old
+        add = entries.append
+        count = len(entries)
+        shown = 0
+        t_update = time.time()
+        try:
+            for root in roots:
+                if stop_flag and stop_flag.value:
+                    break
+                if not os.path.isdir(root):
+                    continue
+                walker = (self._walk(root, follow_links, excludes, stop_flag)
+                          if recursive else self._walk_flat(root))
+                for dirpath, filename, size, mtime in walker:
+                    dot = filename.rfind(".")
+                    ext = filename[dot + 1:].lower() if dot > 0 else ""
+                    add((filename.lower(), dirpath, ext, mtime, size,
+                         filename))
+                    count += 1
+                    shown += 1
+                    now = time.time()
+                    if now - t_update >= 0.5:
+                        t_update = now
+                        self.progress = {"current": dirpath, "count": shown,
+                                         "done": False}
+                        if stop_flag and stop_flag.value:
+                            break
+            with self._lock:
+                self._entries = entries
+            self.last_scan_time = time.time()
+            self.progress = {"current": "", "count": count, "done": True}
+        except Exception as exc:                     # safety net
+            self.last_error = str(exc)
+            self.progress = {"current": "ERROR: %s" % exc, "count": count,
+                             "done": True}
+        finally:
+            self._scanning = False
+            if on_done:
+                try:
+                    on_done(count, self.last_error)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _walk(root, follow_links, excludes, stop_flag=None):
+        """Iterative os.scandir walk (fast, no recursion limit).
+
+        Symlinks/junctions are never descended into unless
+        `follow_links` is on; even then, a realpath set guards against
+        loops (e.g. C:\\Music\\shortcut -> C:\\Music), which matters on
+        Windows where junctions are common.
+        """
+        stack = [root]
+        pop, append = stack.pop, stack.append
+        join = os.path.join
+        scandir = os.scandir
+        excl = set(excludes)
+        visited = set()
+        try:
+            visited.add(os.path.realpath(root))
+        except OSError:
+            pass
+        while stack:
+            if stop_flag and stop_flag.value:
+                return
+            d = pop()
+            try:
+                it = scandir(d)
+            except OSError:
+                continue
+            dirs, files = [], []
+            with it:
+                for de in it:
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            if de.name.lower() not in excl:
+                                dirs.append((join(d, de.name), False))
+                        elif de.is_dir(follow_symlinks=True):
+                            # a symlink or junction pointing at a dir
+                            if follow_links and de.name.lower() not in excl:
+                                dirs.append((join(d, de.name), True))
+                        elif de.is_file(follow_symlinks=False):
+                            files.append(de)
+                    except OSError:
+                        continue
+            for de in files:
+                try:
+                    st = de.stat(follow_symlinks=False)
+                    yield d, de.name, st.st_size, st.st_mtime
+                except OSError:
+                    continue
+            for path, is_link in dirs:
+                if is_link:
+                    try:
+                        rp = os.path.realpath(path)
+                    except OSError:
+                        continue
+                    if rp in visited:
+                        continue
+                    visited.add(rp)
+                append(path)
+
+    @staticmethod
+    def _walk_flat(root):
+        try:
+            it = os.scandir(root)
+        except OSError:
+            return
+        with it:
+            for de in it:
+                try:
+                    if de.is_file(follow_symlinks=False):
+                        st = de.stat(follow_symlinks=False)
+                        yield root, de.name, st.st_size, st.st_mtime
+                except OSError:
+                    continue
+
+    # -- persistence ----------------------------------------------------
+
+    def save_cache(self, path):
+        data = {"version": 2,
+                "roots": self.last_roots,
+                "saved": datetime.now().isoformat(timespec="seconds"),
+                "entries": self.snapshot()}
+        return save_json(path, data)
+
+    def load_cache(self, path):
+        data = load_json(path)
+        if not data or "entries" not in data:
+            return 0
+        try:
+            with self._lock:
+                self._entries = [tuple(e) for e in data["entries"]]
+            self.last_roots = data.get("roots", [])
+            return len(self._entries)
+        except Exception:
+            return 0
+
+
+# ---------------------------------------------------------------------------
+# Query parsing (foobar2000-like quick search syntax)
+# ---------------------------------------------------------------------------
+
+SIZE_UNITS = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3,
+              "tb": 1024 ** 4, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3,
+              "t": 1024 ** 4}
+
+_OP = r"(>=|<=|=>|=<|>|<|=)"
+_SIZE_RE = re.compile(r"^%s\s*(\d+(?:[.,]\d+)?)\s*"
+                      r"(b|kb|mb|gb|tb)\s*$" % _OP, re.I)
+_DATE_RE = re.compile(r"^%s\s*(\d{4})"
+                      r"(?:-(\d{1,2})(?:-(\d{1,2}))?)?"
+                      r"(?:[ T](\d{1,2}):(\d{2}))?$" % _OP)
+_EXT_RE = re.compile(r"^ext[:=](.+)$", re.I)
+
+
+def parse_token(tok):
+    """Classify one token -> (kind, value).
+
+    kinds: 'word' substring | 'glob' wildcard | 'size' (op,bytes)
+           'date' (op,ts)   | 'ext' set-of-extensions
+    """
+    m = _EXT_RE.match(tok)
+    if m:
+        exts = {e.lstrip(".").lower()
+                for e in re.split(r"[,\s]+", m.group(1).strip()) if e}
+        return ("ext", exts)
+
+    # Date first: a bare number without a size unit (">2020") means a date.
+    m = _DATE_RE.match(tok)
+    if m:
+        op = m.group(1).replace("=>", ">=").replace("=<", "<=")
+        y, mo, d, hh, mm = m.groups()[1:]
+        y = int(y)
+        gran_time = hh is not None
+        if op in ("<", "<="):
+            mo = int(mo) if mo else 12
+            d = int(d) if d else 31
+            hh = int(hh) if gran_time else 23
+            mm = int(mm) if gran_time else 59
+        else:
+            mo = int(mo) if mo else 1
+            d = int(d) if d else 1
+            hh = int(hh) if gran_time else 0
+            mm = int(mm) if gran_time else 0
+        ts = _safe_ts(y, mo, d, hh, mm)
+        return ("date", (op, ts))
+
+    m = _SIZE_RE.match(tok)
+    if m:
+        op = m.group(1).replace("=>", ">=").replace("=<", "<=")
+        num = float(m.group(2).replace(",", "."))
+        unit = m.group(3).lower()
+        return ("size", (op, int(num * SIZE_UNITS.get(unit, 1))))
+
+    if "*" in tok or "?" in tok:
+        return ("glob", tok.lower())
+
+    return ("word", tok.lower())
+
+
+def _safe_ts(y, mo, d, hh, mm):
+    for day in (d, min(d, 28)):
+        try:
+            return datetime(y, mo, day, hh, mm).timestamp()
+        except ValueError:
+            continue
+    return 0
+
+
+class Query(object):
+    """Parsed query; empty query matches everything."""
+
+    __slots__ = ("raw", "words", "globs", "sizes", "dates", "exts", "empty")
+
+    def __init__(self, text):
+        self.raw = text
+        self.words, self.globs = [], []
+        self.sizes, self.dates = [], []
+        self.exts = set()
+        # Split on whitespace, honouring "double quoted" phrases only.
+        # Apostrophes and # are ordinary characters (the old app broke on
+        # them); a stray quote falls back to whitespace splitting.
+        toks = [t[1:-1] if len(t) > 1 and t[0] == '"' and t[-1] == '"'
+                else t
+                for t in re.findall(r'"[^"]*"|\S+', text)]
+        for tok in toks:
+            kind, val = parse_token(tok)
+            if kind == "word":
+                self.words.append(val)
+            elif kind == "glob":
+                self.globs.append(val)
+            elif kind == "size":
+                self.sizes.append(val)
+            elif kind == "date":
+                self.dates.append(val)
+            else:
+                self.exts |= val
+        self.empty = not (self.words or self.globs or self.sizes
+                          or self.dates or self.exts)
+
+    def matches(self, name_l, path_l, ext, size, mtime):
+        for w in self.words:
+            if w not in name_l and w not in path_l:
+                return False
+        if self.globs and not (any(fnmatch.fnmatch(name_l, g)
+                                   for g in self.globs)
+                               or any(fnmatch.fnmatch(path_l, g)
+                                      for g in self.globs)):
+            return False
+        if self.exts and ext not in self.exts:
+            return False
+        for op, lim in self.sizes:
+            if op == ">" and not size > lim:
+                return False
+            if op == ">=" and not size >= lim:
+                return False
+            if op == "<" and not size < lim:
+                return False
+            if op == "<=" and not size <= lim:
+                return False
+            if op == "=" and size != lim:
+                return False
+        for op, lim in self.dates:
+            if op == ">" and not mtime > lim:
+                return False
+            if op == ">=" and not mtime >= lim:
+                return False
+            if op == "<" and not mtime < lim:
+                return False
+            if op == "<=" and not mtime <= lim:
+                return False
+            if op == "=" and abs(mtime - lim) > 86400:
+                return False
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Shell actions (open file / reveal in Explorer)
+# ---------------------------------------------------------------------------
+
+def full_path(entry):
+    """entry = (name_l, dirpath, ext, mtime, size, name)"""
+    d = entry[1]
+    if d.endswith(("\\", "/")):
+        return d + entry[5]
+    return d + os.sep + entry[5]
+
+
+def open_file(path):
+    try:
+        if IS_WIN:
+            os.startfile(path)          # noqa: Windows only
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
+def reveal_in_explorer(path):
+    """Open an Explorer window with the file selected (Windows)."""
+    if IS_WIN and _shell32 is not None:
+        try:
+            pidl = _PIDL()
+            if _SHParseDisplayName(path, None, ctypes.byref(pidl), 0,
+                                   None) == 0:
+                hr = _SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                _ILFree(pidl)
+                if hr == 0:
+                    return None
+        except Exception:
+            pass
+        try:  # fallback that always works, just flickers a window
+            subprocess.Popen(['explorer', '/select,"{}"'.format(
+                os.path.normpath(path))])
+            return None
+        except Exception as exc:
+            return str(exc)
+    # non-Windows: open the containing folder
+    d = os.path.dirname(path) or "."
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", d])
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
+def show_properties(path):
+    """Open the standard Windows file properties dialog."""
+    if IS_WIN:
+        try:
+            os.startfile(path, "properties")
+            return None
+        except Exception as exc:
+            return str(exc)
+    return "The Properties dialog is only available on Windows."
+
+
+def delete_to_trash(path):
+    """Move to Recycle Bin via PowerShell; fall back to permanent delete."""
+    if IS_WIN:
+        try:
+            cmd = ("$sh=New-Object -ComObject Shell.Application;"
+                   "$f=$sh.Namespace(0).ParseName('%s');"
+                   "if($f){$f.InvokeVerb('delete')}"
+                   % path.replace("'", "''"))
+            r = subprocess.call(["powershell", "-NoProfile", "-Command", cmd])
+            if r == 0:
+                return not os.path.exists(path)
+        except Exception:
+            pass
+    try:
+        os.remove(path)
+        return True
+    except Exception:
+        return False
+
+
+def copy_to_clipboard(widget, text):
+    try:
+        widget.clipboard_clear()
+        widget.clipboard_append(text)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+
+COLUMNS = ("name", "path", "type", "size", "date")
+HEADERS = {"name": "Name", "path": "Path", "type": "Type",
+           "size": "Size", "date": "Date"}
+SORT_KEYS = {
+    "name": lambda e: natural_key(e[5]),
+    "path": lambda e: natural_key(e[1].lower()),
+    "type": lambda e: (e[2], natural_key(e[5])),
+    "size": lambda e: e[4],                     # raw bytes: numeric sort
+    "date": lambda e: e[3],
+}
+COL_VALUE = {
+    "name": lambda e: e[5],
+    "path": lambda e: e[1],
+    "type": lambda e: e[2] or "(none)",
+    "size": lambda e: fmt_size(e[4]),
+    "date": lambda e: fmt_date(e[3]),
+}
+
+
+def derive_title(text):
+    """Visible tab title derived from the search input (the filter text
+    itself is never truncated)."""
+    t = " ".join(text.split())
+    if not t:
+        return "New tab"
+    return (t[:25] + "\u2026") if len(t) > 25 else t
+
+
+class TabBar(tk.Frame):
+    """Browser-like tab strip: clickable title + [x] inside each tab."""
+
+    BG = "#c4c4c4"
+    BG_SEL = "#f6f6f6"
+
+    def __init__(self, master, app):
+        tk.Frame.__init__(self, master, bg=self.BG)
+        self.app = app
+        self.buttons = {}          # tab -> (frame, label, close)
+
+    def add(self, tab):
+        f = tk.Frame(self, bg=self.BG)
+        lbl = tk.Label(f, text=" New tab ", bg=self.BG, fg="#111",
+                       padx=6, pady=2)
+        x = tk.Label(f, text="\u2715", bg=self.BG, fg="#555",
+                     padx=4, pady=2)
+        lbl.pack(side="left")
+        x.pack(side="left")
+        f.pack(side="left", padx=(3, 0), pady=(3, 0))
+        lbl.bind("<Button-1>", lambda e: self.app.select_tab(tab))
+        x.bind("<Button-1>", lambda e: self.app.close_tab(tab))
+        x.bind("<Enter>", lambda e: x.config(fg="#000"))
+        x.bind("<Leave>", lambda e: x.config(fg="#555"))
+        self.buttons[tab] = (f, lbl, x)
+
+    def set_title(self, tab, title):
+        btns = self.buttons.get(tab)
+        if btns:
+            btns[1].config(text=" %s " % title)
+
+    def mark(self, tab):
+        for t, (f, lbl, x) in self.buttons.items():
+            bg = self.BG_SEL if t is tab else self.BG
+            f.config(bg=bg)
+            lbl.config(bg=bg)
+            x.config(bg=bg)
+
+    def remove(self, tab):
+        btns = self.buttons.pop(tab, None)
+        if btns:
+            btns[0].destroy()
+
+
+class SearchTab(ttk.Frame):
+    """One tab = filter entry (+ [+] button) + results treeview."""
+
+    def __init__(self, master, app):
+        ttk.Frame.__init__(self, master)
+        self.app = app
+        self.matches = []          # query-order matches
+        self.view = []             # display order (after sorting)
+        self.match_count = 0
+        self.sort_col = None       # three-state sort: None = neutral
+        self.sort_desc = False
+        self._after_filter = None
+        self._after_fit = None
+        self._last_fit_text = None
+        self.manual_cols = False   # user dragged a column separator
+        self._shown = 0            # rows currently inserted (lazy loading)
+        self._bold_ok = False
+        self._build()
+
+    def _build(self):
+        # -- filter row (directly above the list, foobar2000 style) ------
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=4, pady=(4, 2))
+        ttk.Label(bar, text="Filter:").pack(side="left")
+        self.ent = ttk.Entry(bar)
+        self.ent.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        self.ent.bind("<KeyRelease>", self._on_key)
+        self.ent.bind("<Escape>", lambda e: (self.ent.delete(0, "end"),
+                                             self.apply_filter()))
+        self.ent.bind("<Return>", lambda e: self.apply_filter(force=True))
+        plus = ttk.Button(bar, text="+", width=3,
+                          command=self.app.new_tab)
+        plus.pack(side="right")
+
+        # -- results tree -------------------------------------------------
+        wrap = ttk.Frame(self)
+        wrap.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+        style = ttk.Style(wrap)
+        try:
+            style.configure("Treeview", rowheight=20)
+        except Exception:
+            pass
+        self.tree = ttk.Treeview(wrap, columns=COLUMNS, show="headings",
+                                 selectmode="extended")
+        anchors = {"name": "w", "path": "w", "type": "w", "size": "e",
+                   "date": "w"}
+        f = tkfont.nametofont("TkDefaultFont")
+        self._date_w = f.measure("2026-08-25") + 30
+        try:
+            hf = tkfont.nametofont("TkHeadingFont").copy()
+            hf.config(weight="bold")
+            style.configure("Bold.Treeview.Heading", font=hf)
+            self.tree.heading("name", style="Bold.Treeview.Heading")
+            self._bold_ok = True
+            self.tree.heading("name", style="Treeview.Heading")
+        except tk.TclError:
+            self._bold_ok = False
+        for c in COLUMNS:
+            self.tree.heading(c, command=lambda cc=c: self.on_header(cc))
+            self._set_header(c)
+            if c == "date":
+                # fixed minimum size to show YYYY-MM-DD
+                self.tree.column(c, width=self._date_w, minwidth=self._date_w,
+                                 anchor=anchors[c], stretch=False)
+            else:
+                self.tree.column(c, width=120, anchor=anchors[c],
+                                 stretch=False)
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self._vsb = vsb
+        hsb = ttk.Scrollbar(wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=self._on_scroll,
+                            xscrollcommand=hsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+
+        self.tree.tag_configure("oddrow", background="#f4f4f4")
+        self.tree.tag_configure("evenrow", background="#ffffff")
+
+        self.tree.bind("<Double-1>", self.on_double_click)
+        self.tree.bind("<ButtonRelease-1>", self.on_release)
+        self.tree.bind("<Return>", self.on_open)
+        self.tree.bind("<Alt-Return>", self.on_reveal)
+        self.tree.bind("<Control-c>", self.on_copy_paths)
+        self.tree.bind("<Button-3>", self.on_right_click)
+        self.tree.bind("<Configure>", self._on_configure)
+
+    # -- filtering ---------------------------------------------------------
+
+    def _on_key(self, event):
+        if event.keysym in ("Up", "Down", "Left", "Right", "Tab", "Home",
+                            "End", "Shift_L", "Shift_R", "Control_L",
+                            "Control_R", "Alt_L", "Alt_R", "Return",
+                            "Escape", "Prior", "Next"):
+            return
+        self.app.set_tab_title(self, derive_title(self.ent.get()))
+        if self._after_filter:
+            self.after_cancel(self._after_filter)
+        self._after_filter = self.after(150, self.apply_filter)
+
+    def focus_filter(self):
+        self.ent.focus_set()
+        self.ent.icursor("end")
+
+    def apply_filter(self, force=False):
+        """Re-scan the index against the current query and refill the list."""
+        self._after_filter = None
+        text = self.ent.get().strip()
+        self.app.set_tab_title(self, derive_title(text))
+        q = Query(text)
+        src = self.app.index.snapshot()
+        matches = [e for e in src
+                   if q.matches(e[0], e[1].lower(), e[2], e[4], e[3])]
+        self.matches = matches
+        self.match_count = len(matches)
+        self._apply_sort()
+        self._populate()
+        self.app.update_status()
+
+    def _apply_sort(self):
+        if self.sort_col is None:
+            self.view = list(self.matches)     # neutral: index order
+        else:
+            self.view = sorted(
+                self.matches, key=SORT_KEYS[self.sort_col],
+                reverse=self.sort_desc)
+
+    def _populate(self):
+        tree = self.tree
+        tree.delete(*tree.get_children())
+        self._shown = 0
+        self._insert_more()
+        # Smart auto-resize: refit columns when the query changed.
+        text = self.ent.get()
+        if text != self._last_fit_text:
+            self._last_fit_text = text
+            self.fit_columns()
+
+    def _insert_more(self):
+        """Append the next chunk of rows. There is no display cap; loading
+        in chunks keeps typing instant even with hundreds of thousands of
+        matches, and scrolling near the bottom loads more automatically."""
+        end = min(len(self.view), self._shown + CHUNK)
+        insert = self.tree.insert
+        for i in range(self._shown, end):
+            e = self.view[i]
+            insert("", "end", iid=str(i),
+                   tags=("oddrow" if i % 2 else "evenrow",),
+                   values=(e[5], e[1], e[2] or "(none)", fmt_size(e[4]),
+                           fmt_date(e[3])))
+        self._shown = end
+
+    def _on_scroll(self, first, last):
+        self._vsb.set(first, last)
+        if float(last) >= 0.999 and self._shown < len(self.view):
+            self._insert_more()
+
+    def _on_configure(self, _event=None):
+        if self._after_fit:
+            self.after_cancel(self._after_fit)
+        self._after_fit = self.after(150, self.fit_columns)
+
+    def _set_header(self, col):
+        """Header text for `col`; the sorted column is marked bold where
+        this Tk supports per-heading styles, otherwise with brackets."""
+        txt = HEADERS[col]
+        active = (col == self.sort_col)
+        if active:
+            txt += " \u25b2" if not self.sort_desc else " \u25bc"
+        if self._bold_ok:
+            try:
+                self.tree.heading(
+                    col, text=txt,
+                    style="Bold.Treeview.Heading" if active
+                    else "Treeview.Heading")
+                return
+            except tk.TclError:
+                self._bold_ok = False
+        if active:
+            txt = "[%s]" % txt
+        self.tree.heading(col, text=txt)
+
+    def fit_columns(self):
+        """Fit all columns into the window width so no horizontal scrollbar
+        appears. Type/size/date get tight fixed maximums ("1009 MB" is the
+        widest size string); the rest goes to name and path, with the file
+        name prioritized. Skipped once the user resized columns by hand."""
+        if self.manual_cols:
+            return
+        total = self.tree.winfo_width()
+        if total <= 60:
+            return
+        f = tkfont.nametofont("TkDefaultFont")
+        rows = self.view[:400]
+
+        def content_w(col, cap):
+            val = COL_VALUE[col]
+            w = f.measure(HEADERS[col]) + 34
+            for e in rows:
+                lw = f.measure(val(e)) + 24
+                if lw > w:
+                    w = lw
+            return min(w, cap)
+
+        w_type = content_w("type", f.measure("wxyz") + 36)
+        w_size = content_w("size", f.measure("1009 MB") + 30)
+        w_date = self._date_w
+        remaining = total - w_type - w_size - w_date - 8
+        if remaining < 160:
+            half = max(60, remaining // 2)
+            self.tree.column("name", width=half, stretch=False)
+            self.tree.column("path", width=half, stretch=False)
+            return
+        name_need = content_w("name", remaining)
+        w_name = min(name_need, int(remaining * 0.55))
+        w_path = remaining - w_name
+        if w_path < 100 and remaining >= 180:
+            w_path = 100
+            w_name = max(60, remaining - w_path)
+        for col, w in (("name", w_name), ("path", w_path),
+                       ("type", w_type), ("size", w_size)):
+            self.tree.column(col, width=w, stretch=False)
+
+    def autosize_columns(self, only=None):
+        """Fit one column to its content (double-click on a separator);
+        treated as a manual resize (stops auto-fitting for this tab)."""
+        f = tkfont.nametofont("TkDefaultFont")
+        caps = {"name": 420, "path": 800, "type": 70, "size": 90}
+        cols = (only,) if only else ("name", "path", "type", "size")
+        rows = self.view[:400]
+        for col in cols:
+            val = COL_VALUE[col]
+            w = f.measure(HEADERS[col]) + 26
+            for e in rows:
+                lw = f.measure(val(e)) + 24
+                if lw > w:
+                    w = lw
+            w = min(w, caps[col])
+            self.tree.column(col, width=max(w, 40),
+                             stretch=(col in ("name", "path")))
+        self.manual_cols = True
+
+    def on_release(self, event):
+        if self.tree.identify("region", event.x, event.y) == "separator":
+            self.manual_cols = True
+
+    # -- sorting -----------------------------------------------------------
+
+    def on_header(self, col):
+        # Three-state cycle: ascending -> descending -> neutral.
+        if col != self.sort_col:
+            self.sort_col, self.sort_desc = col, False
+        elif not self.sort_desc:
+            self.sort_desc = True
+        else:
+            self.sort_col, self.sort_desc = None, False
+        for c in COLUMNS:
+            self._set_header(c)
+        self._apply_sort()
+        self._populate()
+
+    # -- actions -----------------------------------------------------------
+
+    def selected_entries(self):
+        out = []
+        for i in self.tree.selection():
+            try:
+                out.append(self.view[int(i)])
+            except (ValueError, IndexError):
+                pass
+        return out
+
+    def on_double_click(self, event):
+        if self.tree.identify("region", event.x, event.y) == "separator":
+            col = self.tree.identify_column(event.x)
+            ci = int(col[1:]) - 1
+            if 0 <= ci < len(COLUMNS):
+                self.autosize_columns(COLUMNS[ci])
+            return
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        try:
+            entry = self.view[int(row)]
+        except (ValueError, IndexError):
+            return
+        path = full_path(entry)
+        col = self.tree.identify_column(event.x)
+        if col == "#2":                       # Path column -> reveal
+            err = reveal_in_explorer(path)
+        else:
+            err = open_file(path)
+        if err:
+            messagebox.showerror(APP_TITLE, err)
+
+    def on_open(self, _event=None):
+        for e in self.selected_entries():
+            err = open_file(full_path(e))
+            if err:
+                messagebox.showerror(APP_TITLE, err)
+                break
+
+    def on_reveal(self, _event=None):
+        sel = self.selected_entries()
+        if sel:
+            err = reveal_in_explorer(full_path(sel[0]))
+            if err:
+                messagebox.showerror(APP_TITLE, err)
+
+    def on_copy_paths(self, _event=None):
+        sel = self.selected_entries()
+        if sel:
+            copy_to_clipboard(self, "\n".join(full_path(e) for e in sel))
+            self.app.set_status_temp("Copied %d path(s) to clipboard"
+                                     % len(sel))
+        return "break"
+
+    def on_right_click(self, event):
+        if self.tree.identify("region", event.x, event.y) != "cell":
+            return
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+        multi = len(self.tree.selection()) > 1
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Open", command=self.on_open)
+        menu.add_command(label="Open in Explorer (select file)",
+                         command=self.on_reveal)
+        menu.add_separator()
+        menu.add_command(label="Copy file name%s" % ("s" if multi else ""),
+                         command=self.on_copy_names)
+        menu.add_command(label="Copy file names with paths"
+                         if multi else "Copy file name with path",
+                         command=self.on_copy_paths)
+        menu.add_command(label="Copy folder path", command=self._copy_folder)
+        if not multi:
+            menu.add_command(label="Properties", command=self.on_properties)
+        menu.add_separator()
+        menu.add_command(label="Delete%s (to Recycle Bin)"
+                         % (" selected" if multi else ""),
+                         command=self._delete)
+        menu.add_command(label="Refresh this view",
+                         command=lambda: self.apply_filter(force=True))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def on_copy_names(self, _event=None):
+        sel = self.selected_entries()
+        if sel:
+            copy_to_clipboard(self, "\n".join(e[5] for e in sel))
+            self.app.set_status_temp("Copied %d file name(s) to clipboard"
+                                     % len(sel))
+        return "break"
+
+    def tabbar_title(self):
+        return derive_title(self.ent.get())
+
+    def on_properties(self, _event=None):
+        sel = self.selected_entries()
+        if not sel:
+            return
+        err = show_properties(full_path(sel[0]))
+        if err:
+            messagebox.showerror(APP_TITLE, err)
+
+    def _copy_folder(self):
+        sel = self.selected_entries()
+        if sel:
+            copy_to_clipboard(self, sel[0][1])
+            self.app.set_status_temp("Copied folder path to clipboard")
+
+    def _delete(self):
+        sel = self.selected_entries()
+        if not sel:
+            return
+        names = "\n".join(full_path(e) for e in sel[:10])
+        if len(sel) > 10:
+            names += "\n... (%d total)" % len(sel)
+        if not messagebox.askyesno(
+                APP_TITLE,
+                "Move %d file(s) to the Recycle Bin?\n\n%s"
+                % (len(sel), names)):
+            return
+        removed = set()
+        for e in sel:
+            p = full_path(e)
+            if delete_to_trash(p):
+                removed.add(p)
+        if removed:
+            self.app.index.remove_under(list(removed))
+            self.apply_filter(force=True)
+            self.app.recalc_folder_counts()
+            self.app.update_index_label()
+
+
+class TwoovieApp(tk.Tk):
+
+    def __init__(self):
+        tk.Tk.__init__(self)
+        self.title("%s %s" % (APP_TITLE, APP_VERSION))
+        self.settings = load_json(SETTINGS_FILE) or {}
+        self.index = FileIndex()
+        self.stop_flag = _Flag()
+        self.folders = []          # [{"path": str, "name": str}, ...]
+        self.folder_counts = {}
+        self.search_tabs = []
+        self.current = None
+        self.last_scan_roots = []
+
+        WinState(self, (980, 640))
+        self._build_menu()
+        self._build_ui()
+        self._restore_session()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.bind_all("<Control-t>", lambda e: self.new_tab())
+        self.bind_all("<Control-w>", lambda e: self.close_tab())
+        self.bind_all("<Control-Tab>", lambda e: self.cycle_tab(1))
+        self.bind_all("<Control-Shift-Tab>", lambda e: self.cycle_tab(-1))
+        self.bind_all("<Control-ISO_Left_Tab>", lambda e: self.cycle_tab(-1))
+        self.bind_all("<F5>", lambda e: self.rescan_all())
+        self._poll_id = self.after(400, self._poll_progress)
+
+    # -- UI skeleton ----------------------------------------------------
+
+    def _build_menu(self):
+        menubar = tk.Menu(self)
+        m_file = tk.Menu(menubar, tearoff=0)
+        m_file.add_command(label="New tab", accelerator="Ctrl+T",
+                           command=self.new_tab)
+        m_file.add_command(label="Close tab", accelerator="Ctrl+W",
+                           command=self.close_tab)
+        m_file.add_separator()
+        m_file.add_command(label="Quit", command=self.on_close)
+        menubar.add_cascade(label="File", menu=m_file)
+
+        self.m_folders = tk.Menu(menubar, tearoff=0,
+                                 postcommand=self._rebuild_folders_menu)
+        menubar.add_cascade(label="Folders", menu=self.m_folders)
+
+        m_help = tk.Menu(menubar, tearoff=0)
+        m_help.add_command(label="Help / filter syntax",
+                           command=lambda: show_help(self))
+        m_help.add_command(
+            label="About",
+            command=lambda: messagebox.showinfo(
+                APP_TITLE, "%s v%s\nInstant file search, foobar2000-style.\n"
+                "Python %s" % (APP_TITLE, APP_VERSION,
+                               sys.version.split()[0])))
+        menubar.add_cascade(label="Help", menu=m_help)
+        self.config(menu=menubar)
+
+    def _rebuild_folders_menu(self):
+        m = self.m_folders
+        m.delete(0, "end")
+        if self.index.is_scanning():
+            m.add_command(label="Stop scan", command=self.stop_scan)
+            m.add_separator()
+        if not self.folders:
+            m.add_command(label="(no folders indexed yet)",
+                          state="disabled")
+        for fo in self.folders:
+            sub = tk.Menu(m, tearoff=0)
+            sub.add_command(label="Rescan",
+                            command=lambda p=fo["path"]: self.scan([p]))
+            sub.add_command(label="Rename...",
+                            command=lambda f=fo: self.rename_folder(f))
+            sub.add_command(label="Remove",
+                            command=lambda f=fo: self.remove_folder(f))
+            count = self.folder_counts.get(fo["path"])
+            label = "%s  (%s, last scan: %s)" % (
+                fo["name"],
+                fmt_count(count) if count is not None else "?",
+                fmt_age(fo.get("last_scan")))
+            m.add_cascade(label=label, menu=sub)
+        m.add_separator()
+        m.add_command(label="Add folder to index...", command=self.add_folder)
+        m.add_command(label="Rescan all", accelerator="F5",
+                      command=self.rescan_all)
+        m.add_command(label="Clear index", command=self.clear_index)
+
+    def _build_ui(self):
+        self.tabbar = TabBar(self, self)
+        self.tabbar.pack(fill="x")
+
+        self.container = tk.Frame(self)
+        self.container.pack(fill="both", expand=True)
+        self.container.rowconfigure(0, weight=1)
+        self.container.columnconfigure(0, weight=1)
+
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x")
+        self.status = ttk.Label(bottom, text="Ready.", anchor="w")
+        self.status.pack(side="left", fill="x", expand=True, padx=6, pady=2)
+        self.idx_lbl = ttk.Label(bottom, text="", anchor="e")
+        self.idx_lbl.pack(side="right", padx=6)
+        self.pb = ttk.Progressbar(bottom, mode="indeterminate", length=120)
+
+        self.new_tab()
+
+    # -- folders ----------------------------------------------------------
+
+    def add_folder(self):
+        if self.index.is_scanning():
+            messagebox.showinfo(APP_TITLE, "A scan is already running.")
+            return
+        d = filedialog.askdirectory(title="Choose a folder to index")
+        if not d:
+            return
+        d = os.path.normpath(d)
+        if any(os.path.normcase(fo["path"]) == os.path.normcase(d)
+               for fo in self.folders):
+            messagebox.showinfo(APP_TITLE, "That folder is already indexed.")
+            return
+        name = simpledialog.askstring(
+            APP_TITLE, "Display name for this folder in the Folders menu:",
+            initialvalue=os.path.basename(d) or d, parent=self)
+        if not name:
+            name = os.path.basename(d) or d
+        self.folders.append({"path": d, "name": name, "last_scan": None})
+        self.save_settings()
+        self.scan([d])
+
+    def remove_folder(self, fo):
+        if not messagebox.askyesno(
+                APP_TITLE,
+                "Remove '%s' from the index?\n\n(%s)\n\n"
+                "The files themselves are not touched."
+                % (fo["name"], fo["path"])):
+            return
+        self.folders.remove(fo)
+        self.index.remove_under([fo["path"]])
+        self.recalc_folder_counts()
+        self.save_settings()
+        self.update_index_label()
+        for tab in self.search_tabs:
+            tab.apply_filter(force=True)
+
+    def rename_folder(self, fo):
+        name = simpledialog.askstring(APP_TITLE, "New display name:",
+                                      initialvalue=fo["name"], parent=self)
+        if name:
+            fo["name"] = name
+            self.save_settings()
+
+    def rescan_all(self):
+        paths = [fo["path"] for fo in self.folders]
+        if paths:
+            self.scan(paths)
+        else:
+            messagebox.showinfo(APP_TITLE,
+                                "Add a folder to index first "
+                                "(Folders menu).")
+
+    def scan(self, roots):
+        if self.index.is_scanning():
+            messagebox.showinfo(APP_TITLE, "A scan is already running.")
+            return
+        roots = [os.path.normpath(r) for r in roots]
+        self.save_settings()
+        self.stop_flag.clear()
+        self.index.cache_enabled = True
+        self.index.cache_path = DEFAULT_CACHE
+        self.last_scan_roots = list(roots)
+        if self.index.start_scan(roots, recursive=True,
+                                 follow_links=False,
+                                 excludes=self.settings.get("excludes", []),
+                                 stop_flag=self.stop_flag,
+                                 on_done=self._scan_done):
+            self.pb.pack(side="right", padx=(0, 6), pady=2,
+                         before=self.idx_lbl)
+            self.pb.start(60)
+            self.status.config(text="Scanning...")
+
+    def stop_scan(self):
+        self.stop_flag.set()
+        self.status.config(text="Stopping after current folder...")
+
+    def _scan_done(self, count, err):
+        # called from worker thread -> marshal to UI thread
+        self.ui_threadsafe(lambda: self._scan_done_ui(count, err))
+
+    def _scan_done_ui(self, count, err):
+        self.pb.stop()
+        self.pb.pack_forget()
+        if not err:
+            now = time.time()
+            for r in self.last_scan_roots:
+                for fo in self.folders:
+                    if os.path.normcase(fo["path"]) == os.path.normcase(r):
+                        fo["last_scan"] = now
+            self.save_settings()
+        self.recalc_folder_counts()
+        self.update_index_label()
+        if err:
+            self.status.config(text="Scan error: %s (%s files indexed)"
+                               % (err, fmt_count(count)))
+        else:
+            self.status.config(
+                text="Indexed %s files from %d folder(s). "
+                     "(Results refresh when you change the search input.)"
+                % (fmt_count(self.index.count), len(self.last_scan_roots)))
+
+    # -- tabs ---------------------------------------------------------------
+
+    def new_tab(self):
+        tab = SearchTab(self.container, self)
+        tab.grid(row=0, column=0, sticky="nsew")
+        self.search_tabs.append(tab)
+        self.tabbar.add(tab)
+        self.select_tab(tab)
+        return tab
+
+    def select_tab(self, tab):
+        self.current = tab
+        tab.lift()
+        self.tabbar.mark(tab)
+        tab.focus_filter()
+        tab.after_idle(tab.fit_columns)
+        self.update_status()
+
+    def cycle_tab(self, step):
+        if not self.search_tabs:
+            return
+        i = self.search_tabs.index(self.current)
+        self.select_tab(self.search_tabs[(i + step) % len(self.search_tabs)])
+
+    def close_tab(self, tab=None):
+        if tab is None:
+            tab = self.current
+        if tab not in self.search_tabs:
+            return
+        if len(self.search_tabs) == 1:
+            tab.ent.delete(0, "end")
+            self.set_tab_title(tab, derive_title(""))
+            tab.apply_filter()
+            return
+        i = self.search_tabs.index(tab)
+        self.search_tabs.remove(tab)
+        self.tabbar.remove(tab)
+        tab.destroy()
+        self.select_tab(self.search_tabs[max(0, i - 1)])
+        self.save_settings()
+
+    def set_tab_title(self, tab, title):
+        self.tabbar.set_title(tab, title)
+
+    # -- status -------------------------------------------------------------
+
+    def update_status(self):
+        parts = []
+        for t in self.search_tabs:
+            parts.append("%s (%s)" % (t.tabbar_title(),
+                                      fmt_count(t.match_count)))
+        self.status.config(text="  |  ".join(parts))
+
+    def set_status_temp(self, text, ms=2500):
+        self.status.config(text=text)
+        self.after(ms, self.update_status)
+
+    def update_index_label(self):
+        n = self.index.count
+        t = self.index.last_scan_time
+        txt = "Index: %s files" % fmt_count(n)
+        if t:
+            txt += "  (scanned %s)" % datetime.fromtimestamp(
+                t).strftime("%Y-%m-%d %H:%M")
+        self.idx_lbl.config(text=txt)
+
+    def recalc_folder_counts(self):
+        self.folder_counts = self.index.counts_for_roots(
+            [fo["path"] for fo in self.folders])
+
+    def refresh_all_tabs(self):
+        for tab in self.search_tabs:
+            tab.apply_filter(force=True)
+        self.update_index_label()
+
+    def clear_index(self):
+        if messagebox.askyesno(APP_TITLE, "Clear the whole index?"):
+            with self.index._lock:
+                self.index._entries = []
+            self.index.last_scan_time = None
+            self.recalc_folder_counts()
+            self.refresh_all_tabs()
+
+    # -- progress polling -------------------------------------------------
+
+    def _poll_progress(self):
+        prog = self.index.progress
+        if not prog["done"]:
+            self.status.config(
+                text="Scanning... %s files  %s"
+                % (fmt_count(prog["count"]), prog["current"][:70]))
+        self.update_index_label()
+        self._poll_id = self.after(500, self._poll_progress)
+
+    # -- session ----------------------------------------------------------
+
+    def _restore_session(self):
+        folders = self.settings.get("folders", [])
+        if isinstance(folders, list):
+            for fo in folders:
+                if isinstance(fo, dict) and fo.get("path"):
+                    self.folders.append({"path": fo["path"],
+                                         "name": fo.get("name")
+                                         or os.path.basename(fo["path"]),
+                                         "last_scan": fo.get("last_scan")})
+        n = 0
+        if self.settings.get("load_cache_on_start", True):
+            if os.path.exists(DEFAULT_CACHE):
+                n = self.index.load_cache(DEFAULT_CACHE)
+        if n:
+            self.recalc_folder_counts()
+        queries = self.settings.get("tab_queries", [])
+        if isinstance(queries, dict):
+            queries = list(queries.values())
+        for q in queries[1:]:
+            self.new_tab()
+        for tab, q in zip(self.search_tabs, queries):
+            if q:
+                tab.ent.insert(0, q)
+            self.set_tab_title(tab, derive_title(q))
+            tab.apply_filter()
+        active = self.settings.get("active_tab", 0)
+        if isinstance(active, int) and 0 <= active < len(self.search_tabs):
+            self.select_tab(self.search_tabs[active])
+        self.update_index_label()
+        if n:
+            self.set_status_temp(
+                "Loaded cached index: %s files." % fmt_count(n), 6000)
+
+    def save_settings(self):
+        s = dict(self.settings)
+        s["folders"] = self.folders
+        s["load_cache_on_start"] = True
+        try:
+            s["active_tab"] = self.search_tabs.index(self.current)
+        except ValueError:
+            s["active_tab"] = 0
+        s["tab_queries"] = [t.ent.get() for t in self.search_tabs]
+        s["geom"] = self.geometry()
+        self.settings = s
+        save_json(SETTINGS_FILE, s)
+
+    def on_close(self):
+        if self.index.is_scanning():
+            if not messagebox.askyesno(APP_TITLE,
+                                       "A scan is still running. "
+                                       "Quit anyway?"):
+                return
+        self.save_settings()
+        self.destroy()
+
+    # -- thread-safe UI calls ---------------------------------------------
+
+    def ui_threadsafe(self, fn):
+        self.after(0, fn)
+
+
+class WinState(object):
+    """Remember window geometry across runs."""
+
+    def __init__(self, win, default_size):
+        geom = win.settings.get("geom")
+        if geom:
+            try:
+                win.geometry(geom)
+                return
+            except tk.TclError:
+                pass
+        w, h = default_size
+        try:
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            w, h = min(w, sw - 40), min(h, sh - 80)
+            win.geometry("%dx%d+80+60" % (w, h))
+        except Exception:
+            win.geometry("%dx%d" % default_size)
+
+
+class _Flag(object):
+    """Cooperative stop flag for the scanner."""
+
+    def __init__(self):
+        self._set = False
+
+    def set(self):
+        self._set = True
+
+    def clear(self):
+        self._set = False
+
+    @property
+    def value(self):
+        return self._set
+
+
+HELP_TEXT = """\
+twoovie - quick reference
+
+INDEXING (Folders menu)
+  "Add folder to index..." picks a folder or drive, asks for a display
+  name and scans it right away (subfolders included). Every indexed
+  folder is listed in the Folders menu with its file count; each has
+  Rescan / Rename / Remove. Scans run in the background (progress in
+  the status bar, "Stop scan" in the menu). Rescan by hand whenever a
+  folder changed -- roughly once a week is plenty.
+
+SEARCH TABS
+  Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab / Ctrl+Shift+Tab cycle
+  forward/backward. Each tab has a close [x] and a title taken from
+  its search text; the [+] button right of the filter line also opens
+  a tab. Type in the filter box -- results update instantly, and the
+  status line shows how many files each tab found.
+
+FILTER SYNTAX (space-separated tokens, all must match; name AND path)
+  foo bar        name or path contains 'foo' AND 'bar'
+  *.mp3          wildcard match on name or path
+  >3mb  <100kb   file size filters (b kb mb gb tb)
+  >2024-05-01    modified-date filter (also: <2020, =2024-05)
+  ext:pdf        only PDF files (comma-separate for more: ext:pdf,doc)
+  "two words"    quotes keep a phrase with spaces together
+
+SORTING
+  Click a column header: ascending -> descending -> neutral. The active
+  header is marked bold (or with brackets on older Tk) plus an arrow.
+  Size always sorts by true file size ("1 GB" > "9 MB").
+
+COLUMNS
+  Columns always fit the window width (no horizontal scrollbar) and
+  refit when the window is resized; the file name is prioritized over
+  the path. Exception: once you drag a column separator yourself, that
+  tab keeps your manual widths. Double-click a separator to fit one
+  column to its contents. Dates are YYYY-MM-DD (last change), sizes
+  B/KB/MB/GB at 1024 steps. There is no result cap: matches load in
+  chunks and more appear as you scroll.
+
+ACTIONS
+  Double-click row ............ open the file
+  Double-click Path column .... open Explorer with file selected
+  Enter ....................... open selected
+  Alt+Enter / right-click ..... reveal, copy names/paths, Properties,
+                                delete to Recycle Bin
+"""
+
+
+def show_help(parent):
+    top = tk.Toplevel(parent)
+    top.title("Help - " + APP_TITLE)
+    txt = tk.Text(top, wrap="word", width=78, height=28,
+                  font=("Consolas", 10))
+    txt.pack(fill="both", expand=True, padx=6, pady=6)
+    txt.insert("1.0", HELP_TEXT)
+    txt.config(state="disabled")
+    ttk.Button(top, text="Close", command=top.destroy).pack(pady=(0, 6))
+    top.transient(parent)
+
+
+def main():
+    app = TwoovieApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
