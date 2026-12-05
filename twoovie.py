@@ -258,6 +258,7 @@ class FileIndex(object):
         self._lock = threading.Lock()
         self._entries = []
         self._scanning = False
+        self._removals = []        # removals made while a scan is running
         self.progress = {"current": "", "count": 0, "done": True}
         self.last_roots = []
         self.last_scan_time = None
@@ -284,32 +285,47 @@ class FileIndex(object):
     def remove_under(self, roots):
         """Drop every entry inside the given roots (folder removal)."""
         roots_norm = [os.path.normcase(r) for r in roots]
-        with self._lock:
-            self._entries = [e for e in self._entries
-                             if not under_any_root(os.path.normcase(e[1]),
-                                                   roots_norm)]
+        self._remove(lambda entries: [
+            e for e in entries
+            if not under_any_root(os.path.normcase(e[1]), roots_norm)])
 
     def remove_files(self, paths):
         """Drop single files from the index."""
         gone = set(os.path.normcase(p) for p in paths)
+        self._remove(lambda entries: [
+            e for e in entries
+            if os.path.normcase(full_path(e)) not in gone])
+
+    def clear(self):
+        self._remove(lambda entries: [])
+        self.last_scan_time = None
+
+    def _remove(self, removal):
+        """Apply `removal(entries) -> entries` now, and again to the result
+        of a running scan, which started from the list before it."""
         with self._lock:
-            self._entries = [e for e in self._entries
-                             if os.path.normcase(full_path(e)) not in gone]
+            self._entries = removal(self._entries)
+            if self._scanning:
+                self._removals.append(removal)
 
     def stats_for_roots(self, roots):
         """(number of indexed files, total bytes) under each root."""
         roots_norm = [os.path.normcase(r) for r in roots]
         counts = dict.fromkeys(roots, 0)
         sizes = dict.fromkeys(roots, 0)
-        with self._lock:
-            entries = list(self._entries)
-        for e in entries:
-            nd = os.path.normcase(e[1])
+        folders = {}                       # dirpath -> [files, bytes]
+        for e in self.snapshot():
+            f = folders.get(e[1])
+            if f is None:
+                f = folders[e[1]] = [0, 0]
+            f[0] += 1
+            f[1] += e[4]
+        for dirpath, (n, size) in folders.items():
+            nd = os.path.normcase(dirpath)
             for r, rn in zip(roots, roots_norm):
-                if nd == rn or nd.startswith(
-                        rn if rn.endswith(os.sep) else rn + os.sep):
-                    counts[r] += 1
-                    sizes[r] += e[4]
+                if under_any_root(nd, (rn,)):
+                    counts[r] += n
+                    sizes[r] += size
         return dict((r, (counts[r], sizes[r])) for r in roots)
 
     # -- scanning -------------------------------------------------------
@@ -318,7 +334,9 @@ class FileIndex(object):
                    excludes=(), stop_flag=None, on_done=None):
         if self._scanning or not roots:
             return False
-        self._scanning = True
+        with self._lock:
+            self._scanning = True
+            self._removals = []
         self.last_roots = list(roots)
         self.last_error = None
         self.progress = {"current": "starting...", "count": 0, "done": False}
@@ -327,7 +345,7 @@ class FileIndex(object):
             # Auto-save the index cache once the scan finished (worker
             # thread -- file IO here is safe, GUI updates are in on_done).
             try:
-                if count and self.cache_path and self.cache_enabled:
+                if err is None and self.cache_path and self.cache_enabled:
                     self.save_cache(self.cache_path)
             except Exception:
                 pass
@@ -381,7 +399,11 @@ class FileIndex(object):
                         if stop_flag and stop_flag.value:
                             break
             with self._lock:
+                for removal in self._removals:
+                    entries = removal(entries)
                 self._entries = entries
+                self._scanning = False
+                count = len(entries)
             self.last_scan_time = time.time()
             self.progress = {"current": "", "count": count, "done": True}
         except Exception as exc:                     # safety net
@@ -484,8 +506,14 @@ class FileIndex(object):
         if not data or "entries" not in data:
             return 0
         try:
+            good = []
+            for e in data["entries"]:
+                try:
+                    good.append(check_entry(e))
+                except (ValueError, TypeError):
+                    pass                       # skip only the damaged one
             with self._lock:
-                self._entries = [check_entry(e) for e in data["entries"]]
+                self._entries = good
             self.last_roots = data.get("roots", [])
             return len(self._entries)
         except Exception:
@@ -497,8 +525,7 @@ class FileIndex(object):
 # ---------------------------------------------------------------------------
 
 SIZE_UNITS = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3,
-              "tb": 1024 ** 4, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3,
-              "t": 1024 ** 4}
+              "tb": 1024 ** 4}
 
 _OP = r"(>=|<=|=>|=<|>|<|=)"
 _SIZE_RE = re.compile(r"^%s\s*(\d+(?:[.,]\d+)?)\s*"
@@ -595,10 +622,9 @@ class Query(object):
         self.exts = set()
         # Split on whitespace, honouring "double quoted" phrases only.
         # Apostrophes and # are ordinary characters (the old app broke on
-        # them); a stray quote falls back to whitespace splitting.
-        toks = [t[1:-1] if len(t) > 1 and t[0] == '"' and t[-1] == '"'
-                else t
-                for t in re.findall(r'"[^"]*"|\S+', text)]
+        # them); a stray quote is ignored.
+        toks = [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', text)]
+        toks = [t for t in toks if t]
         for tok in toks:
             kind, val = parse_token(tok)
             if kind == "word":
@@ -1043,7 +1069,8 @@ class TabBar(tk.Frame):
 
     def set_title(self, tab, title):
         btns = self.buttons.get(tab)
-        if btns:
+        if btns and getattr(btns[1], "title", None) != title:
+            btns[1].title = title
             btns[1].config(text=" %s " % title if title
                            else BLANK_TITLE)
             self._schedule(tab is self.selected)
@@ -1085,6 +1112,7 @@ class SearchTab(ttk.Frame):
         self._dragged = None       # column whose separator is being dragged
         self._shown = 0            # rows currently inserted (lazy loading)
         self.selected_count = 0
+        self._menu = None          # last right-click menu
         self._anchor = None        # start row of a Shift+key selection
         self.kind_vars = {}        # type filter key -> BooleanVar
         self._bold_ok = False
@@ -1586,7 +1614,9 @@ class SearchTab(ttk.Frame):
             self.tree.focus(row)
             self._anchor = int(row)
         multi = len(self.tree.selection()) > 1
-        menu = tk.Menu(self, tearoff=0)
+        if self._menu:
+            self._menu.destroy()
+        menu = self._menu = tk.Menu(self, tearoff=0)
         menu.add_command(label="Open", command=self.on_open)
         menu.add_command(label="Open in Explorer (select file)",
                          command=self.on_reveal)
@@ -1729,6 +1759,8 @@ class TwoovieApp(tk.Tk):
     def _rebuild_folders_menu(self):
         m = self.m_folders
         m.delete(0, "end")
+        for old in m.winfo_children():         # last time's submenus
+            old.destroy()
         if self.index.is_scanning():
             m.add_command(label="Stop scan", command=self.stop_scan)
             m.add_separator()
@@ -1855,11 +1887,17 @@ class TwoovieApp(tk.Tk):
             return
         self.folders.remove(fo)
         self.index.remove_under([fo["path"]])
+        self._save_index()
         self.recalc_folder_stats()
         self.save_settings()
         self.update_index_label()
         for tab in self.search_tabs:
             tab.apply_filter(force=True)
+
+    def _save_index(self):
+        """Persist removals (a running scan saves when it finishes)."""
+        if not self.index.is_scanning():
+            self.index.save_cache(self.index.cache_path)
 
     def rename_folder(self, fo):
         name = simpledialog.askstring(APP_TITLE, "New display name:",
@@ -1871,7 +1909,9 @@ class TwoovieApp(tk.Tk):
     def rescan_all(self):
         paths = [fo["path"] for fo in self.folders]
         if paths:
-            self.scan(paths)
+            if self.index.is_scanning() or messagebox.askyesno(
+                    APP_TITLE, "Rescan all %d folder(s)?" % len(paths)):
+                self.scan(paths)       # reports a scan already running
         else:
             messagebox.showinfo(APP_TITLE,
                                 "Add a folder to index first "
@@ -1934,22 +1974,23 @@ class TwoovieApp(tk.Tk):
 
     def _scan_done(self, count, err):
         # called from worker thread -> marshal to UI thread
-        self.ui_threadsafe(lambda: self._scan_done_ui(count, err))
+        roots = list(self.last_scan_roots)
+        self.ui_threadsafe(lambda: self._scan_done_ui(count, err, roots))
 
-    def _scan_done_ui(self, count, err):
+    def _scan_done_ui(self, count, err, roots):
         self.pb.stop()
         self.pb.pack_forget()
         self.pb_over.pack_forget()
         if not err:
             now = time.time()
-            for r in self.last_scan_roots:
+            for r in roots:
                 for fo in self.folders:
                     if os.path.normcase(fo["path"]) == os.path.normcase(r):
                         fo["last_scan"] = now
             self.save_settings()
         self.recalc_folder_stats()
         if not err and not self.stop_flag.value:    # complete scans only
-            scanned = set(os.path.normcase(r) for r in self.last_scan_roots)
+            scanned = set(os.path.normcase(r) for r in roots)
             for fo in self.folders:
                 if os.path.normcase(fo["path"]) in scanned:
                     fo["last_count"] = self.folder_stats[fo["path"]][0]
@@ -1962,7 +2003,7 @@ class TwoovieApp(tk.Tk):
             self.status.config(
                 text="Indexed %s files from %d folder(s). "
                      "(Results refresh when you change the search input.)"
-                % (fmt_count(self.index.count), len(self.last_scan_roots)))
+                % (fmt_count(self.index.count), len(roots)))
 
     # -- tabs ---------------------------------------------------------------
 
@@ -2056,9 +2097,10 @@ class TwoovieApp(tk.Tk):
 
     def clear_index(self):
         if messagebox.askyesno(APP_TITLE, "Clear the whole index?"):
-            with self.index._lock:
-                self.index._entries = []
-            self.index.last_scan_time = None
+            if self.index.is_scanning():
+                self.stop_scan()
+            self.index.clear()
+            self._save_index()
             self.recalc_folder_stats()
             self.refresh_all_tabs()
 
@@ -2095,6 +2137,7 @@ class TwoovieApp(tk.Tk):
         queries = self.settings.get("tab_queries", [])
         if isinstance(queries, dict):
             queries = list(queries.values())
+        queries = queries or [""]      # the first tab must be filled too
         for q in queries[1:]:
             self.new_tab()
         kinds = self.settings.get("tab_kinds", [])
@@ -2169,13 +2212,14 @@ class TwoovieApp(tk.Tk):
         failed = ["%s\n    (%s)" % (p, why) for p, why in results if why]
         if removed:
             self.index.remove_files(removed)
-            if not self.index.is_scanning():
-                self.index.save_cache(self.index.cache_path)
+            self._save_index()
             self.recalc_folder_stats()
             self.update_index_label()
+            names = set(os.path.basename(p) for p in removed)
             gone = set(removed)
             for tab in self.search_tabs:
-                if any(full_path(e) in gone for e in tab.matches):
+                if any(e[5] in names and full_path(e) in gone
+                       for e in tab.matches):
                     tab.apply_filter(force=True)
             self.update_status()
         if failed:
@@ -2282,6 +2326,7 @@ COLUMNS
   chunks and more appear as you scroll.
 
 ACTIONS
+  F5 .......................... rescan all folders (asks first)
   Double-click row ............ open the file
   Double-click Path column .... open Explorer with file selected
   Enter ....................... open selected (asks above 20 files)

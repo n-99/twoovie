@@ -84,7 +84,7 @@ Settings and the index cache are stored **next to the program itself**
 ## Notes & tips
 
 * Scans are meant to be **manual and rare** — index a folder once, rescan
-  (per folder via its *Rescan* entry, or everything with **F5**) whenever
+  (per folder via its *Rescan* entry, or everything with **F5**, which asks first) whenever
   its contents changed; once a week is plenty for most folders.
 * A re-scan of a folder replaces exactly that folder's entries, including
   everything in its subfolders; no duplicates.
