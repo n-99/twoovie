@@ -846,7 +846,7 @@ HEADERS = {"name": "Name", "path": "Path", "type": "Type",
            "size": "Size", "date": "Date"}
 SORT_KEYS = {
     "name": lambda e: natural_key(e[5]),
-    "path": lambda e: natural_key(LOWER[e[1]]),
+    "path": lambda e: natural_key(e[1].lower()),
     "type": lambda e: (e[2], natural_key(e[5])),
     "size": lambda e: e[4],                     # raw bytes: numeric sort
     "date": lambda e: e[3],
@@ -917,17 +917,6 @@ def name_width(room, name_need, path_need):
     elif name_need > w and path_need < room - w:    # Name can use the spare
         w = min(name_need, room - path_need)
     return max(room // 2, min(w, room * 3 // 4))
-
-
-class _LowerCache(dict):
-    """folder path -> lower-cased path, shared by all files of a folder."""
-
-    def __missing__(self, path):
-        low = self[path] = path.lower()
-        return low
-
-
-LOWER = _LowerCache()
 
 
 def derive_title(text):
@@ -1243,7 +1232,7 @@ class SearchTab(ttk.Frame):
             matches = list(src)
         else:
             matches = [e for e in src
-                       if q.matches(e[0], LOWER[e[1]], e[2], e[4], e[3])]
+                       if q.matches(e[0], e[1].lower(), e[2], e[4], e[3])]
         self.matches = matches
         self.match_count = len(matches)
         self._apply_sort()
