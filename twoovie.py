@@ -833,6 +833,28 @@ COL_VALUE = {
 }
 
 
+# Type filter buttons: (key, button symbol, extensions). BMP symbols only:
+# the Tk shipped with Python 3.8 cannot display emojis reliably.
+TYPE_FILTERS = (
+    ("image", "\u2b1a",
+     "jpg jpeg png gif bmp webp avif tiff tif"),
+    ("video", "\u25b6",
+     "mp4 mkv avi ogm wmv mpeg mpg mov vob webm rm part"),
+    ("audio", "\u266a",
+     "mp3 flac wav aac m4a m4b ogg wma ac3 aiff"),
+    ("document", "B",
+     "docx doc pdf txt odt rtf azw3 mobi cbz cbr djvu epub"),
+    ("archive", "\u25a4",
+     "zip rar 7z tar gz"),
+)
+
+
+def type_extensions(keys):
+    """All extensions of the given TYPE_FILTERS keys (empty = no filter)."""
+    return set(ext for key, _sym, exts in TYPE_FILTERS if key in keys
+               for ext in exts.split())
+
+
 def name_width(room, name_need, path_need):
     """Automatic width of the Name column; Path gets `room` minus this.
     Name gets 60%, adjusted to the contents but never below half."""
@@ -1003,6 +1025,9 @@ class SearchTab(ttk.Frame):
         self.name_ratio = 0.6      # Name's share of Name+Path once manual
         self._dragged = None       # column whose separator is being dragged
         self._shown = 0            # rows currently inserted (lazy loading)
+        self.selected_count = 0
+        self._anchor = None        # start row of a Shift+key selection
+        self.kind_vars = {}        # type filter key -> BooleanVar
         self._bold_ok = False
         self._build()
 
@@ -1020,6 +1045,15 @@ class SearchTab(ttk.Frame):
         plus = ttk.Button(bar, text="+", width=3,
                           command=self.app.new_tab)
         plus.pack(side="right")
+        # packed right-to-left, so iterate in reverse
+        for key, symbol, _exts in reversed(TYPE_FILTERS):
+            var = self.kind_vars[key] = tk.BooleanVar(self, False)
+            btn = ttk.Checkbutton(bar, text=symbol, width=3, variable=var,
+                                  style="Toolbutton", takefocus=False,
+                                  command=self._on_kind)
+            btn.pack(side="right", padx=(0, 2))
+            self.app.guard_clicks(btn)
+        self.ent.bind("<Down>", self._enter_list)
 
         # -- results tree -------------------------------------------------
         wrap = ttk.Frame(self)
@@ -1083,6 +1117,12 @@ class SearchTab(ttk.Frame):
         self.tree.bind("<Return>", self.on_open)
         self.tree.bind("<Alt-Return>", self.on_reveal)
         self.tree.bind("<Control-c>", self.on_copy_paths)
+        self.tree.bind("<Control-a>", self.select_all)
+        self.tree.bind("<Control-A>", self.select_all)
+        for key in ("Up", "Down", "Prior", "Next", "Home", "End"):
+            self.tree.bind("<%s>" % key, self._on_cursor)
+            self.tree.bind("<Shift-%s>" % key, self._on_cursor)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Button-3>", self.on_right_click)
         self.tree.bind("<Configure>", self._on_configure)
         self.app.guard_clicks(self.tree)
@@ -1101,6 +1141,17 @@ class SearchTab(ttk.Frame):
             self.after_cancel(self._after_filter)
         self._after_filter = self.after(150, self.apply_filter)
 
+    def _on_kind(self):
+        self.apply_filter(force=True)
+        self.focus_filter()
+
+    def kinds(self):
+        return [k for k, v in self.kind_vars.items() if v.get()]
+
+    def set_kinds(self, keys):
+        for key, var in self.kind_vars.items():
+            var.set(key in keys)
+
     def focus_filter(self):
         self.ent.focus_set()
         self.ent.icursor("end")
@@ -1114,8 +1165,10 @@ class SearchTab(ttk.Frame):
         self.app.set_tab_title(self, derive_title(text))
         q = Query(text)
         src = self.app.index.snapshot()
+        exts = type_extensions(self.kinds())
         matches = [e for e in src
-                   if q.matches(e[0], e[1].lower(), e[2], e[4], e[3])]
+                   if (not exts or e[2] in exts)
+                   and q.matches(e[0], e[1].lower(), e[2], e[4], e[3])]
         self.matches = matches
         self.match_count = len(matches)
         self._apply_sort()
@@ -1134,6 +1187,8 @@ class SearchTab(ttk.Frame):
         tree = self.tree
         tree.delete(*tree.get_children())
         self._shown = 0
+        self._anchor = None
+        self.selected_count = 0
         self._insert_more()
         # Smart auto-resize: refit columns when the query changed.
         text = self.ent.get()
@@ -1277,6 +1332,10 @@ class SearchTab(ttk.Frame):
 
     def on_press(self, event):
         self._dragged = None
+        self._anchor = None
+        row = self.tree.identify_row(event.y)
+        if row:
+            self.tree.focus(row)       # keyboard continues from the click
         if self.tree.identify("region", event.x, event.y) == "separator":
             ci = int(self.tree.identify_column(event.x)[1:]) - 1
             if 0 <= ci < len(COLUMNS):
@@ -1292,6 +1351,60 @@ class SearchTab(ttk.Frame):
 
     def _widths(self):
         return [self.tree.column(c, "width") for c in COLUMNS]
+
+    # -- selection ---------------------------------------------------------
+
+    def _on_select(self, _event=None):
+        self.selected_count = len(self.tree.selection())
+        self.app.update_index_label()
+
+    def _load_up_to(self, index):
+        while self._shown <= index and self._shown < len(self.view):
+            self._insert_more()
+
+    def select_all(self, _event=None):
+        self._load_up_to(len(self.view) - 1)     # including unloaded rows
+        self.tree.selection_set(self.tree.get_children())
+        return "break"
+
+    def _enter_list(self, _event=None):
+        """Down arrow in the filter box: continue in the results list."""
+        if self.view:
+            row = self.tree.focus() or "0"
+            self.tree.focus_set()
+            self.tree.focus(row)
+            self.tree.selection_set(row)
+            self.tree.see(row)
+        return "break"
+
+    def _on_cursor(self, event):
+        """Cursor keys; with Shift they select a range from the anchor."""
+        if not self.view:
+            return "break"
+        current = self.tree.focus()
+        page = max(1, self.tree.winfo_height() // 20 - 2)
+        if current:
+            target = int(current) + {"Up": -1, "Down": 1, "Prior": -page,
+                                     "Next": page}.get(event.keysym, 0)
+        else:
+            current, target = "0", 0
+        if event.keysym == "Home":
+            target = 0
+        elif event.keysym == "End":
+            target = len(self.view) - 1
+        target = max(0, min(target, len(self.view) - 1))
+        self._load_up_to(target)
+        if event.state & 0x0001:                              # Shift
+            if self._anchor is None:
+                self._anchor = int(current)
+            lo, hi = sorted((self._anchor, target))
+            self.tree.selection_set([str(i) for i in range(lo, hi + 1)])
+        else:
+            self._anchor = None
+            self.tree.selection_set(str(target))
+        self.tree.focus(str(target))
+        self.tree.see(str(target))
+        return "break"
 
     # -- sorting -----------------------------------------------------------
 
@@ -1756,6 +1869,7 @@ class TwoovieApp(tk.Tk):
         tab.focus_filter()
         tab.after_idle(tab.fit_columns)
         self.update_status()
+        self.update_index_label()
 
     def cycle_tab(self, step):
         if not self.search_tabs:
@@ -1770,6 +1884,7 @@ class TwoovieApp(tk.Tk):
             return
         if len(self.search_tabs) == 1:
             tab.ent.delete(0, "end")
+            tab.set_kinds(())
             self.set_tab_title(tab, derive_title(""))
             tab.apply_filter()
             return
@@ -1807,6 +1922,9 @@ class TwoovieApp(tk.Tk):
         if t:
             txt += "  (scanned %s)" % datetime.fromtimestamp(
                 t).strftime("%Y-%m-%d %H:%M")
+        if self.current and self.current.selected_count > 1:
+            txt = "%s files selected  |  %s" % (
+                fmt_count(self.current.selected_count), txt)
         self.idx_lbl.config(text=txt)
 
     def recalc_folder_stats(self):
@@ -1861,7 +1979,10 @@ class TwoovieApp(tk.Tk):
             queries = list(queries.values())
         for q in queries[1:]:
             self.new_tab()
-        for tab, q in zip(self.search_tabs, queries):
+        kinds = self.settings.get("tab_kinds", [])
+        for i, (tab, q) in enumerate(zip(self.search_tabs, queries)):
+            if i < len(kinds):
+                tab.set_kinds(kinds[i])
             if q:
                 tab.ent.insert(0, q)
             self.set_tab_title(tab, derive_title(q))
@@ -1883,6 +2004,7 @@ class TwoovieApp(tk.Tk):
         except ValueError:
             s["active_tab"] = 0
         s["tab_queries"] = [t.ent.get() for t in self.search_tabs]
+        s["tab_kinds"] = [t.kinds() for t in self.search_tabs]
         s["geom"] = self.geometry()
         self.settings = s
         save_json(SETTINGS_FILE, s)
@@ -2017,6 +2139,10 @@ FILTER SYNTAX (space-separated tokens, all must match; name AND path)
   ext:pdf        only PDF files (comma-separate for more: ext:pdf,doc)
   "two words"    quotes keep a phrase with spaces together
 
+TYPE BUTTONS (left of [+])
+  Show only images, video, audio, documents or archives. Several can be
+  on at once; they combine with the filter text.
+
 SORTING
   Click a column header: ascending -> descending -> neutral. The active
   header is marked bold (or with brackets on older Tk) plus an arrow.
@@ -2035,6 +2161,9 @@ ACTIONS
   Double-click row ............ open the file
   Double-click Path column .... open Explorer with file selected
   Enter ....................... open selected (asks above 20 files)
+  Down (in filter box) ........ move into the results list
+  Shift+cursor keys ........... select several files
+  Ctrl+A (in the list) ........ select all files
   Alt+Enter / right-click ..... reveal, copy names/paths, Properties,
                                 delete to Recycle Bin
   Deleting always asks first and is never permanent: files the Recycle
