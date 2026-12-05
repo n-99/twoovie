@@ -248,6 +248,16 @@ def outermost(roots):
             and not under_any_root(norm[i], [n for n in norm if n != norm[i]])]
 
 
+def reachable(root):
+    """Can this folder be listed right now (drive / share connected)?"""
+    try:
+        with os.scandir(root) as it:
+            next(it, None)
+        return True
+    except OSError:
+        return False
+
+
 class FileIndex(object):
     """In-memory sequence of tuples:
         (name_lower, dirpath, ext_lower, mtime, size, name_display)
@@ -259,6 +269,8 @@ class FileIndex(object):
         self._entries = []
         self._scanning = False
         self.stopped = False       # the last scan was stopped by the user
+        self.completed = []        # roots the last scan finished
+        self.unreachable = []      # roots it could not read (entries kept)
         self._removals = []        # removals made while a scan is running
         self.progress = {"current": "", "count": 0, "done": True}
         self.last_roots = []
@@ -366,57 +378,84 @@ class FileIndex(object):
         roots = outermost(roots)
         # Merge into the existing index so folders scanned at different
         # times are all kept; a re-scan of a folder replaces that folder's
-        # entries INCLUDING everything in its subfolders.
+        # entries INCLUDING everything in its subfolders. Old entries are
+        # only given up for a folder that was actually scanned: not if it
+        # is unreachable (unplugged drive, offline share) or the scan was
+        # stopped before finishing it.
         with self._lock:
             old = self._entries
         roots_norm = [os.path.normcase(r) for r in roots]
-        entries = [e for e in old
-                   if not under_any_root(os.path.normcase(e[1]), roots_norm)]
+        entries, previous = [], [[] for _ in roots]
+        for e in old:
+            nd = os.path.normcase(e[1])
+            for i, rn in enumerate(roots_norm):
+                if under_any_root(nd, (rn,)):
+                    previous[i].append(e)
+                    break
+            else:
+                entries.append(e)
         del old
-        add = entries.append
-        count = len(entries)
+        completed, unreachable = [], []
         shown = 0
         t_update = time.time()
+
+        def stopped():
+            return bool(stop_flag and stop_flag.value)
+
         try:
-            for root in roots:
-                if stop_flag and stop_flag.value:
-                    break
-                if not os.path.isdir(root):
+            for root, before in zip(roots, previous):
+                if stopped():
+                    entries.extend(before)
+                    continue
+                if not reachable(root):
+                    unreachable.append(root)
+                    entries.extend(before)
                     continue
                 walker = (self._walk(root, follow_links, excludes, stop_flag)
                           if recursive else self._walk_flat(root))
+                found = []
                 for dirpath, filename, size, mtime in walker:
                     dot = filename.rfind(".")
                     ext = filename[dot + 1:].lower() if dot > 0 else ""
-                    add((filename.lower(), dirpath, ext, mtime, size,
-                         filename))
-                    count += 1
+                    found.append((filename.lower(), dirpath, ext, mtime, size,
+                                  filename))
                     shown += 1
                     now = time.time()
                     if now - t_update >= 0.5:
                         t_update = now
                         self.progress = {"current": dirpath, "count": shown,
                                          "done": False}
-                        if stop_flag and stop_flag.value:
+                        if stopped():
                             break
+                if not reachable(root):          # lost during the scan
+                    unreachable.append(root)
+                    entries.extend(before)
+                elif stopped():
+                    # keep the old list; a first scan keeps what it found
+                    entries.extend(before or found)
+                else:
+                    completed.append(root)
+                    entries.extend(found)
             with self._lock:
                 for removal in self._removals:
                     entries = removal(entries)
                 self._entries = entries
-                self.stopped = bool(stop_flag and stop_flag.value)
+                self.stopped = stopped()
+                self.completed, self.unreachable = completed, unreachable
                 self._scanning = False
-                count = len(entries)
-            self.last_scan_time = time.time()
-            self.progress = {"current": "", "count": count, "done": True}
+            if completed and entries:
+                self.last_scan_time = time.time()
+            self.progress = {"current": "", "count": len(entries),
+                             "done": True}
         except Exception as exc:                     # safety net
             self.last_error = str(exc)
-            self.progress = {"current": "ERROR: %s" % exc, "count": count,
+            self.progress = {"current": "ERROR: %s" % exc, "count": shown,
                              "done": True}
         finally:
             self._scanning = False
             if on_done:
                 try:
-                    on_done(count, self.last_error)
+                    on_done(len(self._entries), self.last_error)
                 except Exception:
                     pass
 
@@ -449,20 +488,23 @@ class FileIndex(object):
             except OSError:
                 continue
             dirs, files = [], []
-            with it:
-                for de in it:
-                    try:
-                        if de.is_dir(follow_symlinks=False):
-                            if de.name.lower() not in excl:
-                                dirs.append((join(d, de.name), False))
-                        elif de.is_dir(follow_symlinks=True):
-                            # a symlink or junction pointing at a dir
-                            if follow_links and de.name.lower() not in excl:
-                                dirs.append((join(d, de.name), True))
-                        elif de.is_file(follow_symlinks=False):
-                            files.append(de)
-                    except OSError:
-                        continue
+            try:
+                with it:
+                    for de in it:
+                        try:
+                            if de.is_dir(follow_symlinks=False):
+                                if de.name.lower() not in excl:
+                                    dirs.append((join(d, de.name), False))
+                            elif de.is_dir(follow_symlinks=True):
+                                # a symlink or junction pointing at a dir
+                                if follow_links and de.name.lower() not in excl:
+                                    dirs.append((join(d, de.name), True))
+                            elif de.is_file(follow_symlinks=False):
+                                files.append(de)
+                        except OSError:
+                            continue
+            except OSError:     # folder vanished / network hiccup
+                pass
             for de in files:
                 try:
                     st = de.stat(follow_symlinks=False)
@@ -501,6 +543,7 @@ class FileIndex(object):
         data = {"version": 2,
                 "roots": self.last_roots,
                 "saved": datetime.now().isoformat(timespec="seconds"),
+                "scanned": self.last_scan_time,
                 "entries": self.snapshot()}
         return save_json(path, data)
 
@@ -518,6 +561,9 @@ class FileIndex(object):
             with self._lock:
                 self._entries = good
             self.last_roots = data.get("roots", [])
+            scanned = data.get("scanned")
+            if isinstance(scanned, (int, float)):
+                self.last_scan_time = scanned
             return len(self._entries)
         except Exception:
             return 0
@@ -1241,6 +1287,13 @@ class SearchTab(ttk.Frame):
         self.app.guard_clicks(self.tree)
         self.app.guard_clicks(plus)
 
+    def destroy(self):
+        for timer in (self._after_filter, self._after_fit):
+            if timer:
+                self.after_cancel(timer)
+        self._after_filter = self._after_fit = None
+        ttk.Frame.destroy(self)
+
     # -- filtering ---------------------------------------------------------
 
     def _on_key(self, event):
@@ -1328,6 +1381,7 @@ class SearchTab(ttk.Frame):
         """Append the next chunk of rows. There is no display cap; loading
         in chunks keeps typing instant even with hundreds of thousands of
         matches, and scrolling near the bottom loads more automatically."""
+        was_populating, self._populating = self._populating, True
         end = min(len(self.view), self._shown + CHUNK)
         insert = self.tree.insert
         for i in range(self._shown, end):
@@ -1337,6 +1391,7 @@ class SearchTab(ttk.Frame):
                    values=(e[5], e[1], e[2] or "(none)", fmt_size(e[4]),
                            fmt_date(e[3])))
         self._shown = end
+        self._populating = was_populating
 
     def _on_scroll(self, first, last):
         self._vsb.set(first, last)
@@ -2035,27 +2090,24 @@ class TwoovieApp(tk.Tk):
 
     def _scan_done(self, count, err, roots):
         # called from worker thread -> marshal to UI thread
-        stopped = self.index.stopped
+        done = list(self.index.completed)
+        lost = list(self.index.unreachable)
         self.ui_threadsafe(
-            lambda: self._scan_done_ui(count, err, roots, stopped))
+            lambda: self._scan_done_ui(count, err, roots, done, lost))
 
-    def _scan_done_ui(self, count, err, roots, stopped):
+    def _scan_done_ui(self, count, err, roots, done, lost):
         self.pb.stop()
         self.pb.pack_forget()
         self.pb_over.pack_forget()
+        self.recalc_folder_stats()
         if not err:
             now = time.time()
-            for r in roots:
-                for fo in self.folders:
-                    if os.path.normcase(fo["path"]) == os.path.normcase(r):
-                        fo["last_scan"] = now
-        self.recalc_folder_stats()
-        if not err and not stopped:                 # complete scans only
-            scanned = set(os.path.normcase(r) for r in roots)
-            for fo in self.folders:
-                if os.path.normcase(fo["path"]) in scanned:
+            done_norm = [os.path.normcase(r) for r in done]
+            for fo in self.folders:           # includes nested folders
+                path = os.path.normcase(os.path.normpath(fo["path"]))
+                if under_any_root(path, done_norm):
+                    fo["last_scan"] = now
                     fo["last_count"] = self.folder_stats[fo["path"]][0]
-        if not err:
             self.save_settings()
         self.update_index_label()
         if err:
@@ -2065,7 +2117,11 @@ class TwoovieApp(tk.Tk):
             self.status.config(
                 text="Indexed %s files from %d folder(s). "
                      "(Results refresh when you change the search input.)"
-                % (fmt_count(self.index.count), len(roots)))
+                % (fmt_count(self.index.count), len(done)))
+        if lost and not err:
+            messagebox.showwarning(
+                APP_TITLE, "Not reachable, so the previously indexed files "
+                "were kept:\n\n%s" % "\n".join(lost))
 
     # -- tabs ---------------------------------------------------------------
 
@@ -2108,6 +2164,7 @@ class TwoovieApp(tk.Tk):
             tab.set_kinds(())
             self.set_tab_title(tab, derive_title(""))
             tab.apply_filter()
+            self.save_settings()
             return
         i = self.search_tabs.index(tab)
         self.search_tabs.remove(tab)
@@ -2200,12 +2257,17 @@ class TwoovieApp(tk.Tk):
         queries = self.settings.get("tab_queries", [])
         if isinstance(queries, dict):
             queries = list(queries.values())
+        if not isinstance(queries, list):
+            queries = []
+        queries = [q if isinstance(q, str) else "" for q in queries]
         queries = queries or [""]      # the first tab must be filled too
         for q in queries[1:]:
             self.new_tab()
         kinds = self.settings.get("tab_kinds", [])
+        if not isinstance(kinds, list):
+            kinds = []
         for i, (tab, q) in enumerate(zip(self.search_tabs, queries)):
-            if i < len(kinds):
+            if i < len(kinds) and isinstance(kinds[i], list):
                 tab.set_kinds(kinds[i])
             if q:
                 tab.ent.insert(0, q)

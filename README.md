@@ -87,6 +87,8 @@ Settings and the index cache are stored **next to the program itself**
 * Scans are meant to be **manual and rare** — index a folder once, rescan
   (per folder via its *Rescan* entry, or everything with **F5**, which asks first) whenever
   its contents changed; once a week is plenty for most folders.
+* Folders that can't be reached (unplugged drive, offline share) keep their
+  previously indexed files, and you get a warning.
 * A re-scan of a folder replaces exactly that folder's entries, including
   everything in its subfolders; no duplicates.
 * Very old network shares can be slow to walk; use **Stop scan** to keep
