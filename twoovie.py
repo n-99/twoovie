@@ -861,10 +861,8 @@ SUBS_KEY, SUBS_SYMBOL = "subs", "\u241a"
 
 
 def with_subtitles(entries):
-    """The video files that have a subtitle file in the same folder, named
-    like the video: 'Video.mp4' <- 'Video.sub', 'Video.jp.vtt'. The video's
-    name must not run on into a letter or digit, so 'Episode 10.srt' does
-    not count for 'Episode 1.mp4'."""
+    """The video files that have a subtitle file in the same folder named
+    'name.srt' or 'name.<anything>.srt' (likewise .vtt .ass .ssa .sub)."""
     subs = {}                              # folder -> subtitle names, sorted
     for e in entries:
         if e[2] in SUBTITLE_EXTS:
@@ -876,14 +874,11 @@ def with_subtitles(entries):
     for e in entries:
         if e[2] not in videos or e[1] not in subs:
             continue
-        stem = e[0][:-(len(e[2]) + 1)]
+        prefix = e[0][:-len(e[2])]          # file name including the period
         names = subs[e[1]]
-        i = bisect_left(names, stem)
-        while i < len(names) and names[i].startswith(stem):
-            if not names[i][len(stem):len(stem) + 1].isalnum():
-                out.append(e)
-                break
-            i += 1
+        i = bisect_left(names, prefix)
+        if i < len(names) and names[i].startswith(prefix):
+            out.append(e)
     return out
 
 
@@ -1051,6 +1046,8 @@ class SearchTab(ttk.Frame):
         self.sort_col = None       # three-state sort: None = neutral
         self.sort_desc = False
         self._after_filter = None
+        self._applied_text = ""    # search text the list currently shows
+        self._content_need = None  # cached (name, path, type) text widths
         self._after_fit = None
         self._last_fit_text = None
         self.manual_cols = False   # user dragged a column separator
@@ -1092,11 +1089,6 @@ class SearchTab(ttk.Frame):
         # -- results tree -------------------------------------------------
         wrap = ttk.Frame(self)
         wrap.pack(fill="both", expand=True, padx=4, pady=(0, 4))
-        style = ttk.Style(wrap)
-        try:
-            style.configure("Treeview", rowheight=20)
-        except Exception:
-            pass
         self.tree = ttk.Treeview(wrap, columns=COLUMNS, show="headings",
                                  selectmode="extended")
         anchors = {"name": "w", "path": "w", "type": "w", "size": "e",
@@ -1113,9 +1105,6 @@ class SearchTab(ttk.Frame):
                            hfont.measure("Date \u25bc")) + 12
         self._type_head_w = hfont.measure("Type \u25bc") + 8
         try:
-            hf = tkfont.nametofont("TkHeadingFont").copy()
-            hf.config(weight="bold")
-            style.configure("Bold.Treeview.Heading", font=hf)
             self.tree.heading("name", style="Bold.Treeview.Heading")
             self._bold_ok = True
             self.tree.heading("name", style="Treeview.Heading")
@@ -1175,6 +1164,11 @@ class SearchTab(ttk.Frame):
         self.app.set_tab_title(self, derive_title(self.ent.get()))
         if self._after_filter:
             self.after_cancel(self._after_filter)
+            self._after_filter = None
+        # e.g. the release of the W in Ctrl+W arrives in the tab that has
+        # just been activated: refilling would drop its selection
+        if self.ent.get().strip() == self._applied_text:
+            return
         self._after_filter = self.after(150, self.apply_filter)
 
     def _on_kind(self):
@@ -1198,6 +1192,7 @@ class SearchTab(ttk.Frame):
         if force:
             self._last_fit_text = None       # a refresh refits the columns
         text = self.ent.get().strip()
+        self._applied_text = text
         self.app.set_tab_title(self, derive_title(text))
         q = Query(text)
         src = self.app.index.snapshot()
@@ -1225,6 +1220,7 @@ class SearchTab(ttk.Frame):
         tree = self.tree
         tree.delete(*tree.get_children())
         self._shown = 0
+        self._content_need = None
         self._anchor = None
         self.selected_count = 0
         self._insert_more()
@@ -1256,7 +1252,7 @@ class SearchTab(ttk.Frame):
     def _on_configure(self, _event=None):
         if self._after_fit:
             self.after_cancel(self._after_fit)
-        self._after_fit = self.after(150, self.fit_columns)
+        self._after_fit = self.after(30, self.fit_columns)
 
     def _set_header(self, col):
         """Header text for `col`; the sorted column is marked bold where
@@ -1302,11 +1298,17 @@ class SearchTab(ttk.Frame):
                     w = lw
             return min(w, cap)
 
-        w_type = self._type_head_w
-        for e in rows:
-            w_type = max(w_type, f.measure(COL_VALUE["type"](e)) + 12)
-        w_type = min(w_type, f.measure("(none)") + 12)
-        w_size = content_w("size", f.measure("1009 MB") + 30)
+        # Measuring hundreds of strings is slow: only after the list changed,
+        # window resizes reuse the numbers.
+        if self._content_need is None:
+            w_type = self._type_head_w
+            for e in rows:
+                w_type = max(w_type, f.measure(COL_VALUE["type"](e)) + 12)
+            self._content_need = (
+                content_w("name", 100000), content_w("path", 100000),
+                min(w_type, f.measure("(none)") + 12),
+                content_w("size", f.measure("1009 MB") + 30))
+        name_need, path_need, w_type, w_size = self._content_need
         w_date = self._date_w
         remaining = total - w_type - w_size - w_date - 2
         if remaining < 160:
@@ -1314,8 +1316,8 @@ class SearchTab(ttk.Frame):
             self.tree.column("name", width=half, stretch=False)
             self.tree.column("path", width=half, stretch=False)
             return
-        w_name = name_width(remaining, content_w("name", remaining),
-                            content_w("path", remaining))
+        w_name = name_width(remaining, min(name_need, remaining),
+                            min(path_need, remaining))
         w_path = remaining - w_name
         for col, w in (("name", w_name), ("path", w_path),
                        ("type", w_type), ("size", w_size)):
@@ -1628,6 +1630,7 @@ class TwoovieApp(tk.Tk):
 
         WinState(self, (980, 640))
         self._init_click_guard()
+        self._init_styles()
         self._build_menu()
         self._build_ui()
         self._restore_session()
@@ -1645,6 +1648,17 @@ class TwoovieApp(tk.Tk):
         self._drain_ui_queue()
 
     # -- UI skeleton ----------------------------------------------------
+
+    def _init_styles(self):
+        """Only once: every style change makes Tk redo ALL themed widgets."""
+        style = ttk.Style(self)
+        try:
+            style.configure("Treeview", rowheight=20)
+            self._heading_font = tkfont.nametofont("TkHeadingFont").copy()
+            self._heading_font.config(weight="bold")
+            style.configure("Bold.Treeview.Heading", font=self._heading_font)
+        except tk.TclError:
+            pass
 
     def _build_menu(self):
         menubar = tk.Menu(self)
@@ -1922,8 +1936,14 @@ class TwoovieApp(tk.Tk):
         return tab
 
     def select_tab(self, tab):
+        previous = self.current
         self.current = tab
+        tab.grid()
         tab.lift()
+        # Hidden tabs are removed from the layout, otherwise each of them is
+        # resized and redrawn along with the visible one.
+        if previous is not tab and previous in self.search_tabs:
+            previous.grid_remove()
         self.tabbar.mark(tab)
         tab.focus_filter()
         tab.after_idle(tab.fit_columns)
