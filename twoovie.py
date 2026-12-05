@@ -51,6 +51,7 @@ from tkinter import font as tkfont
 APP_TITLE = "twoovie"
 APP_VERSION = "1.0"
 CHUNK = 2000             # rows appended per lazy-load step (no hard cap)
+OPEN_CONFIRM = 20        # ask before opening more files than this
 
 IS_WIN = (sys.platform == "win32")
 
@@ -832,6 +833,17 @@ COL_VALUE = {
 }
 
 
+def name_width(room, name_need, path_need):
+    """Automatic width of the Name column; Path gets `room` minus this.
+    Name gets 60%, adjusted to the contents but never below half."""
+    w = int(room * 0.6)
+    if name_need < w and path_need > room - w:      # Path can use the spare
+        w = max(name_need, room - path_need)
+    elif name_need > w and path_need < room - w:    # Name can use the spare
+        w = min(name_need, room - path_need)
+    return max(room // 2, min(w, room * 3 // 4))
+
+
 def derive_title(text):
     """Visible tab title derived from the search input (the filter text
     itself is never truncated)."""
@@ -889,6 +901,8 @@ class TabBar(tk.Frame):
         x.bind("<Button-1>", lambda e: self.app.close_tab(tab))
         x.bind("<Enter>", lambda e: x.config(fg="#000"))
         x.bind("<Leave>", lambda e: x.config(fg="#555"))
+        self.app.guard_clicks(lbl)
+        self.app.guard_clicks(x)
         self.buttons[tab] = (f, lbl, x)
         self._schedule(False)
 
@@ -986,6 +1000,8 @@ class SearchTab(ttk.Frame):
         self._after_fit = None
         self._last_fit_text = None
         self.manual_cols = False   # user dragged a column separator
+        self.name_ratio = 0.6      # Name's share of Name+Path once manual
+        self._dragged = None       # column whose separator is being dragged
         self._shown = 0            # rows currently inserted (lazy loading)
         self._bold_ok = False
         self._build()
@@ -1062,12 +1078,15 @@ class SearchTab(ttk.Frame):
         self.tree.tag_configure("evenrow", background="#ffffff")
 
         self.tree.bind("<Double-1>", self.on_double_click)
+        self.tree.bind("<ButtonPress-1>", self.on_press)
         self.tree.bind("<ButtonRelease-1>", self.on_release)
         self.tree.bind("<Return>", self.on_open)
         self.tree.bind("<Alt-Return>", self.on_reveal)
         self.tree.bind("<Control-c>", self.on_copy_paths)
         self.tree.bind("<Button-3>", self.on_right_click)
         self.tree.bind("<Configure>", self._on_configure)
+        self.app.guard_clicks(self.tree)
+        self.app.guard_clicks(plus)
 
     # -- filtering ---------------------------------------------------------
 
@@ -1089,6 +1108,8 @@ class SearchTab(ttk.Frame):
     def apply_filter(self, force=False):
         """Re-scan the index against the current query and refill the list."""
         self._after_filter = None
+        if force:
+            self._last_fit_text = None       # a refresh refits the columns
         text = self.ent.get().strip()
         self.app.set_tab_title(self, derive_title(text))
         q = Query(text)
@@ -1116,7 +1137,7 @@ class SearchTab(ttk.Frame):
         self._insert_more()
         # Smart auto-resize: refit columns when the query changed.
         text = self.ent.get()
-        if text != self._last_fit_text:
+        if text != self._last_fit_text or self.manual_cols:
             self._last_fit_text = text
             self.fit_columns()
 
@@ -1168,8 +1189,10 @@ class SearchTab(ttk.Frame):
         """Fit all columns into the window width so no horizontal scrollbar
         appears. Type/size/date get tight fixed maximums ("1009 MB" is the
         widest size string); the rest goes to name and path, with the file
-        name prioritized. Skipped once the user resized columns by hand."""
+        name prioritized. Once the user resized columns by hand, their
+        proportions are kept and still stretched to the window width."""
         if self.manual_cols:
+            self.fill_width()
             return
         total = self.tree.winfo_width()
         if total <= 60:
@@ -1198,15 +1221,35 @@ class SearchTab(ttk.Frame):
             self.tree.column("name", width=half, stretch=False)
             self.tree.column("path", width=half, stretch=False)
             return
-        name_need = content_w("name", remaining)
-        w_name = min(name_need, int(remaining * 0.55))
+        w_name = name_width(remaining, content_w("name", remaining),
+                            content_w("path", remaining))
         w_path = remaining - w_name
-        if w_path < 100 and remaining >= 180:
-            w_path = 100
-            w_name = max(60, remaining - w_path)
         for col, w in (("name", w_name), ("path", w_path),
                        ("type", w_type), ("size", w_size)):
             self.tree.column(col, width=w, stretch=False)
+
+    def fill_width(self, keep=None):
+        """Make hand-sized columns use exactly the window width. `keep` is
+        the column the user just sized: Path absorbs the difference when
+        that was Name, otherwise Name does. Without it (window resize,
+        refresh) Name and Path keep their proportions."""
+        total = self.tree.winfo_width()
+        if total <= 60:
+            return
+        width = dict((c, self.tree.column(c, "width")) for c in COLUMNS)
+        room = max(120, total - width["type"] - width["size"]
+                   - width["date"] - 2)
+        if keep is None:
+            name = int(room * self.name_ratio)
+        elif keep == "name":
+            name = width["name"]
+        else:
+            name = room - width["path"]
+        name = max(60, min(name, room - 60))
+        if keep is not None:
+            self.name_ratio = name / float(room)
+        self.tree.column("name", width=name, stretch=False)
+        self.tree.column("path", width=room - name, stretch=False)
 
     def autosize_columns(self, only=None):
         """Fit one column to its content (double-click on a separator);
@@ -1215,6 +1258,8 @@ class SearchTab(ttk.Frame):
         caps = {"name": 420, "path": 800, "type": 70, "size": 90}
         if only == "date":
             self.tree.column("date", width=self._date_w)
+            if self.manual_cols:
+                self.fill_width("date")
             return
         cols = (only,) if only else ("name", "path", "type", "size")
         rows = self.view[:400]
@@ -1226,13 +1271,27 @@ class SearchTab(ttk.Frame):
                 if lw > w:
                     w = lw
             w = min(w, caps[col])
-            self.tree.column(col, width=max(w, 40),
-                             stretch=(col in ("name", "path")))
+            self.tree.column(col, width=max(w, 40), stretch=False)
         self.manual_cols = True
+        self.fill_width(only or "name")
 
-    def on_release(self, event):
+    def on_press(self, event):
+        self._dragged = None
         if self.tree.identify("region", event.x, event.y) == "separator":
-            self.manual_cols = True
+            ci = int(self.tree.identify_column(event.x)[1:]) - 1
+            if 0 <= ci < len(COLUMNS):
+                self._dragged = (COLUMNS[ci], self._widths())
+
+    def on_release(self, _event):
+        if self._dragged:
+            col, before = self._dragged
+            self._dragged = None
+            if self._widths() != before:
+                self.manual_cols = True
+                self.fill_width(col)
+
+    def _widths(self):
+        return [self.tree.column(c, "width") for c in COLUMNS]
 
     # -- sorting -----------------------------------------------------------
 
@@ -1282,8 +1341,15 @@ class SearchTab(ttk.Frame):
             self.app.run_shell(open_file, path)
 
     def on_open(self, _event=None):
-        for e in self.selected_entries():
+        sel = self.selected_entries()
+        if len(sel) > OPEN_CONFIRM and not messagebox.askyesno(
+                APP_TITLE,
+                "Are you sure you want to open %s files?" % fmt_count(len(sel)),
+                icon="warning", default="no"):
+            return "break"
+        for e in sel:
             self.app.run_shell(open_file, full_path(e))
+        return "break"
 
     def on_reveal(self, _event=None):
         sel = self.selected_entries()
@@ -1383,11 +1449,13 @@ class TwoovieApp(tk.Tk):
         self.folders = []          # [{"path": str, "name": str}, ...]
         self.folder_stats = {}     # path -> (file count, total bytes)
         self._ui_queue = queue.Queue()   # calls from worker threads
+        self._expected = 0         # file count the running scan should reach
         self.search_tabs = []
         self.current = None
         self.last_scan_roots = []
 
         WinState(self, (980, 640))
+        self._init_click_guard()
         self._build_menu()
         self._build_ui()
         self._restore_session()
@@ -1484,8 +1552,51 @@ class TwoovieApp(tk.Tk):
         self.idx_lbl = ttk.Label(bottom, text="", anchor="e")
         self.idx_lbl.pack(side="right", padx=6)
         self.pb = ttk.Progressbar(bottom, mode="indeterminate", length=120)
+        # Shown instead of pb once a scan finds more files than last time
+        # (the native Windows progress bar cannot be recoloured).
+        self.pb_over = tk.Frame(bottom, bg="#e8a000", width=120, height=15)
 
         self.new_tab()
+
+    # -- stray clicks after maximizing --------------------------------------
+
+    # Double-clicking the title bar maximizes while the button is still
+    # down; the window then lies under the pointer and Tk reports that as
+    # a click inside the app. Such clicks are swallowed.
+
+    def _init_click_guard(self):
+        self._win_state = self.state()
+        self._ignore_until = 0.0
+        for event in ("<ButtonPress-1>", "<Double-Button-1>",
+                      "<Triple-Button-1>", "<B1-Motion>",
+                      "<ButtonRelease-1>"):
+            self.bind_class("ClickGuard", event, self._guard_click)
+        self.bind("<Configure>", self._watch_state, add="+")
+
+    def guard_clicks(self, widget):
+        widget.bindtags(("ClickGuard",) + widget.bindtags())
+
+    def _guard_click(self, _event):
+        if time.time() < self._ignore_until:
+            return "break"
+
+    def _watch_state(self, event):
+        if event.widget is not self:
+            return
+        state = self.state()
+        if state != self._win_state:
+            self._win_state = state
+            self._ignore_until = time.time() + 0.3
+            self._extend_guard()
+
+    def _extend_guard(self):
+        """Keep ignoring for as long as the left button is still held."""
+        if not IS_WIN:
+            return
+        button = 2 if _user32.GetSystemMetrics(23) else 1    # swapped mouse
+        if _user32.GetAsyncKeyState(button) & 0x8000:
+            self._ignore_until = time.time() + 0.3
+            self.after(50, self._extend_guard)
 
     # -- folders ----------------------------------------------------------
 
@@ -1556,10 +1667,41 @@ class TwoovieApp(tk.Tk):
                                  excludes=self.settings.get("excludes", []),
                                  stop_flag=self.stop_flag,
                                  on_done=self._scan_done):
+            self._expected = self._expected_files(roots)
             self.pb.pack(side="right", padx=(0, 6), pady=2,
                          before=self.idx_lbl)
-            self.pb.start(60)
+            if self._expected:
+                self.pb.config(mode="determinate", maximum=self._expected,
+                               value=0)
+            else:
+                self.pb.config(mode="indeterminate", maximum=100, value=0)
+                self.pb.start(60)
             self.status.config(text="Scanning...")
+
+    def _expected_files(self, roots):
+        """File count of these folders at their last scan, or 0 if it is
+        unknown for any of them."""
+        total = 0
+        for r in roots:
+            n = 0
+            for fo in self.folders:
+                if os.path.normcase(fo["path"]) == os.path.normcase(r):
+                    stats = self.folder_stats.get(fo["path"])
+                    n = fo.get("last_count") or (stats[0] if stats else 0)
+            if not n:
+                return 0
+            total += n
+        return total
+
+    def _show_progress(self, count):
+        if not self._expected:
+            return
+        if count <= self._expected:
+            self.pb.config(value=count)
+        elif self.pb.winfo_manager():
+            self.pb.pack_forget()
+            self.pb_over.pack(side="right", padx=(0, 6), pady=2,
+                              before=self.idx_lbl)
 
     def stop_scan(self):
         self.stop_flag.set()
@@ -1572,6 +1714,7 @@ class TwoovieApp(tk.Tk):
     def _scan_done_ui(self, count, err):
         self.pb.stop()
         self.pb.pack_forget()
+        self.pb_over.pack_forget()
         if not err:
             now = time.time()
             for r in self.last_scan_roots:
@@ -1580,6 +1723,12 @@ class TwoovieApp(tk.Tk):
                         fo["last_scan"] = now
             self.save_settings()
         self.recalc_folder_stats()
+        if not err and not self.stop_flag.value:    # complete scans only
+            scanned = set(os.path.normcase(r) for r in self.last_scan_roots)
+            for fo in self.folders:
+                if os.path.normcase(fo["path"]) in scanned:
+                    fo["last_count"] = self.folder_stats[fo["path"]][0]
+            self.save_settings()
         self.update_index_label()
         if err:
             self.status.config(text="Scan error: %s (%s files indexed)"
@@ -1682,6 +1831,7 @@ class TwoovieApp(tk.Tk):
     def _poll_progress(self):
         prog = self.index.progress
         if not prog["done"]:
+            self._show_progress(prog["count"])
             self.status.config(
                 text="Scanning... %s files  %s"
                 % (fmt_count(prog["count"]), prog["current"][:70]))
@@ -1698,7 +1848,8 @@ class TwoovieApp(tk.Tk):
                     self.folders.append({"path": fo["path"],
                                          "name": fo.get("name")
                                          or os.path.basename(fo["path"]),
-                                         "last_scan": fo.get("last_scan")})
+                                         "last_scan": fo.get("last_scan"),
+                                         "last_count": fo.get("last_count")})
         n = 0
         if self.settings.get("load_cache_on_start", True):
             if os.path.exists(DEFAULT_CACHE):
@@ -1875,7 +2026,7 @@ COLUMNS
   Columns always fit the window width (no horizontal scrollbar) and
   refit when the window is resized; the file name is prioritized over
   the path. Exception: once you drag a column separator yourself, that
-  tab keeps your manual widths. Double-click a separator to fit one
+  tab keeps your proportions, still filling the width. Double-click a separator to fit one
   column to its contents. Dates are YYYY-MM-DD (last change), sizes
   B/KB/MB/GB at 1024 steps. There is no result cap: matches load in
   chunks and more appear as you scroll.
@@ -1883,7 +2034,7 @@ COLUMNS
 ACTIONS
   Double-click row ............ open the file
   Double-click Path column .... open Explorer with file selected
-  Enter ....................... open selected
+  Enter ....................... open selected (asks above 20 files)
   Alt+Enter / right-click ..... reveal, copy names/paths, Properties,
                                 delete to Recycle Bin
   Deleting always asks first and is never permanent: files the Recycle

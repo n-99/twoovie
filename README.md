@@ -14,15 +14,15 @@ entirely from RAM; no background indexing, no waiting.
 | Instant search while you type | type in the **Filter** box of any tab; matches against **file name AND full path** (`blob` finds `C:\blobfolder\somefile.bla`) |
 | Index folders or whole drives | **Folders** menu → *Add folder to index...* → pick a display name → it scans right away (subfolders included) |
 | Folder overview | the **Folders** menu lists every indexed folder with its display name, **file count**, **size** and **scan age** (`3d`, `5h`, `24m`); each folder has *Rescan / Rename / Remove* |
-| Non-blocking scans | scanning runs in a background thread with a progress bar in the status bar; **Stop scan** stays available; the UI stays usable |
+| Non-blocking scans | scanning runs in a background thread with a progress bar in the status bar (percentage based on the last scan's file count, orange once there are more files); **Stop scan** stays available; the UI stays usable |
 | Scan results stay put | a finished scan does **not** refresh existing results — they update when you change the tab's search input |
 | Browser-style tabs | title derived from the search text, **[x]** close button inside each tab, **Ctrl+T** new tab, **[+]** button right of the filter line, **Ctrl+Tab** / **Ctrl+Shift+Tab** cycle forward/backward; arrow buttons scroll the tabs when they don't fit; closing the active tab moves to the one on its right |
 | Session restore | tabs, their search texts, folders and window size are saved across runs |
 | Sorting | click a header: **ascending → descending → neutral** (three-state); the active header is **bold** (brackets on older Tk) with a ▲/▼ arrow; **size sorts numerically** (`1 GB` > `9 MB`) |
-| Smart columns | always fit the window width (no horizontal scrollbar; window resizes refit the active tab; file name prioritized over path; type/size/date have tight fixed maximums). Exception: once you drag a separator yourself, the tab keeps your manual widths. Date is fixed-width `YYYY-MM-DD` (file's last change); sizes in B/KB/MB/GB at 1024 steps (`9.4 MB`, `12 MB`) |
+| Smart columns | always fit the window width (no horizontal scrollbar; window resizes refit the active tab; file name prioritized over path; type/size/date have tight fixed maximums). Exception: once you drag a separator yourself, the tab keeps your proportions, still filling the width. Date is fixed-width `YYYY-MM-DD` (file's last change); sizes in B/KB/MB/GB at 1024 steps (`9.4 MB`, `12 MB`) |
 | No result cap | every match is reachable — results render in chunks and more rows appear as you scroll, so typing stays instant even with 100,000+ matches |
 | Status line | shows how many files **each tab** found, plus the total index size |
-| Right-click menu | *Copy file names*, *Copy file names with paths*, *Properties* (Windows dialog), open, reveal in Explorer, delete to Recycle Bin (asks first; never deletes permanently, so files on drives without a Recycle Bin are left alone) |
+| Right-click menu | *Copy file names*, *Copy file names with paths*, *Properties* (Windows dialog), open (asks above 20 files), reveal in Explorer, delete to Recycle Bin (asks first; never deletes permanently, so files on drives without a Recycle Bin are left alone) |
 | Open actions | double-click a row opens the file; double-click the **Path** column opens Explorer with the file selected |
 
 ## Filter syntax (foobar2000 quick-search style)
