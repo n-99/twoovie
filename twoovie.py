@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
@@ -1174,7 +1175,10 @@ class TwoovieApp(tk.Tk):
         self.bind_all("<Control-w>", lambda e: self.close_tab())
         self.bind_all("<Control-Tab>", lambda e: self.cycle_tab(1))
         self.bind_all("<Control-Shift-Tab>", lambda e: self.cycle_tab(-1))
-        self.bind_all("<Control-ISO_Left_Tab>", lambda e: self.cycle_tab(-1))
+        try:
+            self.bind_all("<Control-ISO_Left_Tab>", lambda e: self.cycle_tab(-1))
+        except tk.TclError:
+            pass
         self.bind_all("<F5>", lambda e: self.rescan_all())
         self._poll_id = self.after(400, self._poll_progress)
 
