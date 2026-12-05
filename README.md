@@ -40,7 +40,9 @@ report 2024            name or path contains "report" AND "2024"
 *.flac                 ends with .flac (* at either end matches the whole string)
 t*st                   wildcard inside a word: matches anywhere in name or path
 >3mb  <100kb           size filters (b kb mb gb tb)
->2024-05-01  <2020     modified-date filters (ISO dates)
+>2024-05-01  <2020     modified after that day / before 2020 (ISO dates)
+>=2024  <=2024-05      the same, including the year / month named
+=2024-05               modified during May 2024
 ext:mp3,flac           only these extensions
 "two words"            quotes keep a phrase together
 ```

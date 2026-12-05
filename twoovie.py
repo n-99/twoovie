@@ -35,6 +35,7 @@ How it works
 Run it with:   python twoovie.py
 """
 
+import calendar
 import os
 import queue
 import re
@@ -45,12 +46,13 @@ import time
 import tkinter as tk
 
 from bisect import bisect_left
-from datetime import datetime
+from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 APP_TITLE = "twoovie"
 APP_VERSION = "1.0"
+SELECT_CONFIRM = 20000   # ask before loading more rows than this at once
 CHUNK = 2000             # rows appended per lazy-load step (no hard cap)
 OPEN_CONFIRM = 20        # ask before opening more files than this
 
@@ -227,6 +229,25 @@ def under_any_root(dirpath_norm, roots_norm):
     return False
 
 
+def check_entry(e):
+    """Index entry from the cache file; raises if it is damaged."""
+    name_l, dirpath, ext, mtime, size, name = e
+    if not (isinstance(name_l, str) and isinstance(dirpath, str)
+            and isinstance(ext, str) and isinstance(name, str)
+            and isinstance(mtime, (int, float))
+            and isinstance(size, (int, float))):
+        raise ValueError("damaged index entry")
+    return tuple(e)
+
+
+def outermost(roots):
+    """The roots without those lying inside another one (or repeated)."""
+    norm = [os.path.normcase(r) for r in roots]
+    return [r for i, r in enumerate(roots)
+            if norm[i] not in norm[:i]
+            and not under_any_root(norm[i], [n for n in norm if n != norm[i]])]
+
+
 class FileIndex(object):
     """In-memory sequence of tuples:
         (name_lower, dirpath, ext_lower, mtime, size, name_display)
@@ -255,7 +276,8 @@ class FileIndex(object):
         return self._scanning
 
     def snapshot(self):
-        """Return a stable list to iterate over during filtering."""
+        """The live list, not a copy. Safe to iterate only because writers
+        REPLACE self._entries and never change it in place."""
         with self._lock:
             return self._entries
 
@@ -322,6 +344,7 @@ class FileIndex(object):
 
     def _scan_worker(self, roots, recursive, follow_links, excludes,
                      stop_flag, on_done):
+        roots = outermost(roots)
         # Merge into the existing index so folders scanned at different
         # times are all kept; a re-scan of a folder replaces that folder's
         # entries INCLUDING everything in its subfolders.
@@ -462,7 +485,7 @@ class FileIndex(object):
             return 0
         try:
             with self._lock:
-                self._entries = [tuple(e) for e in data["entries"]]
+                self._entries = [check_entry(e) for e in data["entries"]]
             self.last_roots = data.get("roots", [])
             return len(self._entries)
         except Exception:
@@ -502,21 +525,7 @@ def parse_token(tok):
     m = _DATE_RE.match(tok)
     if m:
         op = m.group(1).replace("=>", ">=").replace("=<", "<=")
-        y, mo, d, hh, mm = m.groups()[1:]
-        y = int(y)
-        gran_time = hh is not None
-        if op in ("<", "<="):
-            mo = int(mo) if mo else 12
-            d = int(d) if d else 31
-            hh = int(hh) if gran_time else 23
-            mm = int(mm) if gran_time else 59
-        else:
-            mo = int(mo) if mo else 1
-            d = int(d) if d else 1
-            hh = int(hh) if gran_time else 0
-            mm = int(mm) if gran_time else 0
-        ts = _safe_ts(y, mo, d, hh, mm)
-        return ("date", (op, ts))
+        return ("date", (op,) + date_period(*m.groups()[1:]))
 
     m = _SIZE_RE.match(tok)
     if m:
@@ -531,13 +540,30 @@ def parse_token(tok):
     return ("word", tok.lower())
 
 
-def _safe_ts(y, mo, d, hh, mm):
-    for day in (d, min(d, 28)):
-        try:
-            return datetime(y, mo, day, hh, mm).timestamp()
-        except ValueError:
-            continue
-    return 0
+def date_period(y, mo, d, hh, mm):
+    """(start, end) timestamps of the year, month, day or minute written;
+    end is exclusive. Out-of-range parts are clamped (04-31 -> 04-30)."""
+    y = max(1, min(int(y), 9998))
+    month = max(1, min(int(mo or 1), 12))
+    day = max(1, min(int(d or 1), calendar.monthrange(y, month)[1]))
+    start = datetime(y, month, day, min(int(hh or 0), 23),
+                     min(int(mm or 0), 59))
+    if hh is not None:
+        end = start + timedelta(minutes=1)
+    elif d:
+        end = start + timedelta(days=1)
+    elif mo:
+        end = start + timedelta(days=calendar.monthrange(y, month)[1])
+    else:
+        end = datetime(y + 1, 1, 1)
+    return _timestamp(start), _timestamp(end)
+
+
+def _timestamp(dt):
+    try:
+        return dt.timestamp()
+    except (OSError, OverflowError, ValueError):   # Windows: before 1970
+        return 0 if dt.year < 1970 else float("inf")
 
 
 def compile_glob(pattern):
@@ -608,16 +634,16 @@ class Query(object):
                 return False
             if op == "=" and size != lim:
                 return False
-        for op, lim in self.dates:
-            if op == ">" and not mtime > lim:
+        for op, start, end in self.dates:
+            if op == ">" and not mtime >= end:
                 return False
-            if op == ">=" and not mtime >= lim:
+            if op == ">=" and not mtime >= start:
                 return False
-            if op == "<" and not mtime < lim:
+            if op == "<" and not mtime < start:
                 return False
-            if op == "<=" and not mtime <= lim:
+            if op == "<=" and not mtime < end:
                 return False
-            if op == "=" and abs(mtime - lim) > 86400:
+            if op == "=" and not start <= mtime < end:
                 return False
         return True
 
@@ -820,7 +846,7 @@ HEADERS = {"name": "Name", "path": "Path", "type": "Type",
            "size": "Size", "date": "Date"}
 SORT_KEYS = {
     "name": lambda e: natural_key(e[5]),
-    "path": lambda e: natural_key(e[1].lower()),
+    "path": lambda e: natural_key(LOWER[e[1]]),
     "type": lambda e: (e[2], natural_key(e[5])),
     "size": lambda e: e[4],                     # raw bytes: numeric sort
     "date": lambda e: e[3],
@@ -893,13 +919,27 @@ def name_width(room, name_need, path_need):
     return max(room // 2, min(w, room * 3 // 4))
 
 
+class _LowerCache(dict):
+    """folder path -> lower-cased path, shared by all files of a folder."""
+
+    def __missing__(self, path):
+        low = self[path] = path.lower()
+        return low
+
+
+LOWER = _LowerCache()
+
+
 def derive_title(text):
     """Visible tab title derived from the search input (the filter text
     itself is never truncated)."""
     t = " ".join(text.split())
     if not t:
-        return "New tab"
+        return ""
     return (t[:25] + "\u2026") if len(t) > 25 else t
+
+
+BLANK_TITLE = " " * 10          # keeps an untitled tab wide enough to click
 
 
 class TabBar(tk.Frame):
@@ -939,7 +979,7 @@ class TabBar(tk.Frame):
 
     def add(self, tab):
         f = tk.Frame(self.strip, bg=self.BG)
-        lbl = tk.Label(f, text=" New tab ", bg=self.BG, fg="#111",
+        lbl = tk.Label(f, text=BLANK_TITLE, bg=self.BG, fg="#111",
                        padx=6, pady=2)
         x = tk.Label(f, text="\u2715", bg=self.BG, fg="#555",
                      padx=4, pady=2)
@@ -1015,7 +1055,8 @@ class TabBar(tk.Frame):
     def set_title(self, tab, title):
         btns = self.buttons.get(tab)
         if btns:
-            btns[1].config(text=" %s " % title)
+            btns[1].config(text=" %s " % title if title
+                           else BLANK_TITLE)
             self._schedule(tab is self.selected)
 
     def mark(self, tab):
@@ -1122,12 +1163,9 @@ class SearchTab(ttk.Frame):
                                  stretch=False)
         vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
         self._vsb = vsb
-        hsb = ttk.Scrollbar(wrap, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=self._on_scroll,
-                            xscrollcommand=hsb.set)
+        self.tree.configure(yscrollcommand=self._on_scroll)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
         wrap.rowconfigure(0, weight=1)
         wrap.columnconfigure(0, weight=1)
 
@@ -1199,9 +1237,13 @@ class SearchTab(ttk.Frame):
         if SUBS_KEY in self.kinds():
             src = with_subtitles(src)
         exts = type_extensions(self.kinds())
-        matches = [e for e in src
-                   if (not exts or e[2] in exts)
-                   and q.matches(e[0], e[1].lower(), e[2], e[4], e[3])]
+        if exts:
+            src = [e for e in src if e[2] in exts]
+        if q.empty:
+            matches = list(src)
+        else:
+            matches = [e for e in src
+                       if q.matches(e[0], LOWER[e[1]], e[2], e[4], e[3])]
         self.matches = matches
         self.match_count = len(matches)
         self._apply_sort()
@@ -1292,18 +1334,16 @@ class SearchTab(ttk.Frame):
         def content_w(col, cap):
             val = COL_VALUE[col]
             w = f.measure(HEADERS[col]) + 34
-            for e in rows:
-                lw = f.measure(val(e)) + 24
-                if lw > w:
-                    w = lw
+            for text in set(val(e) for e in rows):
+                w = max(w, f.measure(text) + 24)
             return min(w, cap)
 
         # Measuring hundreds of strings is slow: only after the list changed,
         # window resizes reuse the numbers.
         if self._content_need is None:
             w_type = self._type_head_w
-            for e in rows:
-                w_type = max(w_type, f.measure(COL_VALUE["type"](e)) + 12)
+            for text in set(COL_VALUE["type"](e) for e in rows):
+                w_type = max(w_type, f.measure(text) + 12)
             self._content_need = (
                 content_w("name", 100000), content_w("path", 100000),
                 min(w_type, f.measure("(none)") + 12),
@@ -1420,7 +1460,15 @@ class SearchTab(ttk.Frame):
         while self._shown <= index and self._shown < len(self.view):
             self._insert_more()
 
+    def _may_load_all(self):
+        rest = len(self.view) - self._shown
+        return rest <= SELECT_CONFIRM or messagebox.askyesno(
+            APP_TITLE, "This loads %s more rows and may take a long time. "
+            "Continue?" % fmt_count(rest), default="no")
+
     def select_all(self, _event=None):
+        if not self._may_load_all():
+            return "break"
         self._load_up_to(len(self.view) - 1)     # including unloaded rows
         self.tree.selection_set(self.tree.get_children())
         return "break"
@@ -1450,6 +1498,8 @@ class SearchTab(ttk.Frame):
         if event.keysym == "Home":
             target = 0
         elif event.keysym == "End":
+            if not self._may_load_all():
+                return "break"
             target = len(self.view) - 1
         target = max(0, min(target, len(self.view) - 1))
         self._load_up_to(target)
@@ -1868,7 +1918,7 @@ class TwoovieApp(tk.Tk):
         """File count of these folders at their last scan, or 0 if it is
         unknown for any of them."""
         total = 0
-        for r in roots:
+        for r in outermost(roots):
             n = 0
             for fo in self.folders:
                 if os.path.normcase(fo["path"]) == os.path.normcase(r):
@@ -1986,8 +2036,8 @@ class TwoovieApp(tk.Tk):
     def update_status(self):
         parts = []
         for t in self.search_tabs:
-            parts.append("%s (%s)" % (t.tabbar_title(),
-                                      fmt_count(t.match_count)))
+            part = "%s (%s)" % (t.tabbar_title(), fmt_count(t.match_count))
+            parts.append(part.strip())
         self.status.config(text="  |  ".join(parts))
 
     def set_status_temp(self, text, ms=2500):
@@ -2134,7 +2184,11 @@ class TwoovieApp(tk.Tk):
                 self.index.save_cache(self.index.cache_path)
             self.recalc_folder_stats()
             self.update_index_label()
-            self.current.apply_filter(force=True)
+            gone = set(removed)
+            for tab in self.search_tabs:
+                if any(full_path(e) in gone for e in tab.matches):
+                    tab.apply_filter(force=True)
+            self.update_status()
         if failed:
             more = "\n... (%d total)" % len(failed) if len(failed) > 10 else ""
             messagebox.showwarning(
@@ -2214,7 +2268,8 @@ FILTER SYNTAX (space-separated tokens, all must match; name AND path)
   *.mp3          ends with .mp3 (* at either end matches the whole string)
   t*st           wildcard inside a word: matches anywhere
   >3mb  <100kb   file size filters (b kb mb gb tb)
-  >2024-05-01    modified-date filter (also: <2020, =2024-05)
+  >2024-05-01    modified after that day (also: <2020 = before 2020,
+                 >= and <= include the date, =2024-05 = during May)
   ext:pdf        only PDF files (comma-separate for more: ext:pdf,doc)
   "two words"    quotes keep a phrase with spaces together
 
