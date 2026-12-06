@@ -1047,10 +1047,10 @@ DUP_EXT_MIN = 16 * 1024 * 1024     # same size + extension: larger than this
 
 def potential_duplicates(entries):
     """Files sharing size AND name (over 20 KB), or size AND extension
-    (over 16 MB), with another file. .vob, *-fanart.jpg and *-poster.jpg are
+    (over 16 MB), with another file. .vob, .js, *-fanart.jpg and *-poster.jpg are
     left out entirely. Largest first, so candidates are next to each other."""
     wanted = [e for e in entries
-              if e[4] > DUP_NAME_MIN and e[2] != "vob"
+              if e[4] > DUP_NAME_MIN and e[2] not in ("vob", "js")
               and not e[0].endswith(("-fanart.jpg", "-poster.jpg"))]
     names, exts = {}, {}
     for e in wanted:
@@ -2654,8 +2654,8 @@ TYPE BUTTONS (left of [+])
 
 POTENTIAL DUPLICATES (File menu)
   Opens a tab with files that share size and name (over 20 KB) or size and
-  extension (over 16 MB) with another file; not .vob, *-fanart.jpg or
-  *-poster.jpg. Nothing is compared byte by byte: check before deleting.
+  extension (over 16 MB) with another file; not .vob, .js,
+  *-fanart.jpg or *-poster.jpg. Nothing is compared byte by byte: check before deleting.
 
 SORTING
   Click a column header: ascending -> descending -> neutral. The active
