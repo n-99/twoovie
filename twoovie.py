@@ -134,7 +134,8 @@ def fmt_size(n):
     below 10 (e.g. '9.4 MB'), but a trailing '.0' is left out ('12 MB')."""
     step = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if step < 1024.0 or unit == "TB":
+        # 1023.5 would be shown as "1024": use the next unit instead
+        if step < (1024.0 if unit == "B" else 1023.5) or unit == "TB":
             if unit == "B":
                 return "%d B" % int(step)
             if step >= 10:
@@ -207,7 +208,7 @@ def save_json(path, obj):
         import json
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f)
+            json.dump(obj, f, separators=(",", ":"))
         os.replace(tmp, path)
         return True
     except Exception:
@@ -248,6 +249,15 @@ def outermost(roots):
             and not under_any_root(norm[i], [n for n in norm if n != norm[i]])]
 
 
+JUNCTION_TAG = 0xA0000003          # IO_REPARSE_TAG_MOUNT_POINT
+
+
+def is_junction(entry):
+    """Windows junction? Python 3.8 reports these as ordinary folders."""
+    st = entry.stat(follow_symlinks=False)      # free on Windows
+    return getattr(st, "st_reparse_tag", 0) == JUNCTION_TAG
+
+
 def reachable(root):
     """Can this folder be listed right now (drive / share connected)?"""
     try:
@@ -268,6 +278,7 @@ class FileIndex(object):
         self._lock = threading.Lock()
         self._entries = []
         self._scanning = False
+        self._save_lock = threading.Lock()   # one cache write at a time
         self.stopped = False       # the last scan was stopped by the user
         self.completed = []        # roots the last scan finished
         self.unreachable = []      # roots it could not read (entries kept)
@@ -376,26 +387,12 @@ class FileIndex(object):
 
     def _scan_worker(self, roots, recursive, follow_links, excludes,
                      stop_flag, on_done):
-        roots = outermost(roots)
         # Merge into the existing index so folders scanned at different
         # times are all kept; a re-scan of a folder replaces that folder's
         # entries INCLUDING everything in its subfolders. Old entries are
         # only given up for a folder that was actually scanned: not if it
         # is unreachable (unplugged drive, offline share) or the scan was
         # stopped before finishing it.
-        with self._lock:
-            old = self._entries
-        roots_norm = [os.path.normcase(r) for r in roots]
-        entries, previous = [], [[] for _ in roots]
-        for e in old:
-            nd = os.path.normcase(e[1])
-            for i, rn in enumerate(roots_norm):
-                if under_any_root(nd, (rn,)):
-                    previous[i].append(e)
-                    break
-            else:
-                entries.append(e)
-        del old
         completed, unreachable = [], []
         shown = 0
         t_update = time.time()
@@ -404,6 +401,20 @@ class FileIndex(object):
             return bool(stop_flag and stop_flag.value)
 
         try:
+            roots = outermost(roots)
+            with self._lock:
+                old = self._entries
+            roots_norm = [os.path.normcase(r) for r in roots]
+            entries, previous = [], [[] for _ in roots]
+            for e in old:
+                nd = os.path.normcase(e[1])
+                for i, rn in enumerate(roots_norm):
+                    if under_any_root(nd, (rn,)):
+                        previous[i].append(e)
+                        break
+                else:
+                    entries.append(e)
+            del old
             for root, before in zip(roots, previous):
                 if stopped():
                     entries.extend(before)
@@ -497,8 +508,10 @@ class FileIndex(object):
                     for de in it:
                         try:
                             if de.is_dir(follow_symlinks=False):
-                                if de.name.lower() not in excl:
-                                    dirs.append((join(d, de.name), False))
+                                link = IS_WIN and is_junction(de)
+                                if (de.name.lower() not in excl
+                                        and (follow_links or not link)):
+                                    dirs.append((join(d, de.name), link))
                             elif de.is_dir(follow_symlinks=True):
                                 # a symlink or junction pointing at a dir
                                 if follow_links and de.name.lower() not in excl:
@@ -549,7 +562,8 @@ class FileIndex(object):
                 "saved": datetime.now().isoformat(timespec="seconds"),
                 "scanned": self.last_scan_time,
                 "entries": self.snapshot()}
-        return save_json(path, data)
+        with self._save_lock:
+            return save_json(path, data)
 
     def load_cache(self, path):
         data = load_json(path)
@@ -1027,6 +1041,30 @@ def mpcpl_text(selected, index_entries):
     return "\n".join(lines) + "\n"
 
 
+DUP_NAME_MIN = 20 * 1024           # same size + name: larger than this
+DUP_EXT_MIN = 16 * 1024 * 1024     # same size + extension: larger than this
+
+
+def potential_duplicates(entries):
+    """Files sharing size AND name (over 20 KB), or size AND extension
+    (over 16 MB), with another file. .vob, *-fanart.jpg and *-poster.jpg are
+    left out entirely. Largest first, so candidates are next to each other."""
+    wanted = [e for e in entries
+              if e[4] > DUP_NAME_MIN and e[2] != "vob"
+              and not e[0].endswith(("-fanart.jpg", "-poster.jpg"))]
+    names, exts = {}, {}
+    for e in wanted:
+        key = (e[4], e[0])
+        names[key] = names.get(key, 0) + 1
+        if e[4] > DUP_EXT_MIN and e[2]:
+            key = (e[4], e[2])
+            exts[key] = exts.get(key, 0) + 1
+    found = [e for e in wanted
+             if names[(e[4], e[0])] > 1 or exts.get((e[4], e[2]), 0) > 1]
+    found.sort(key=lambda e: (-e[4], e[2], e[0], e[1]))
+    return found
+
+
 def name_width(room, name_need, path_need):
     """Automatic width of the Name column; Path gets `room` minus this.
     Name gets 60%, adjusted to the contents but never below half."""
@@ -1211,6 +1249,8 @@ class SearchTab(ttk.Frame):
         self._populating = False
         self.selected_count = 0
         self.selected_size = 0
+        self.duplicates = False    # tab lists potential duplicates only
+        self._dup_cache = (None, None)   # (index list, its duplicates)
         self._menu = None          # last right-click menu
         self._anchor = None        # start row of a Shift+key selection
         self.kind_vars = {}        # type filter key -> BooleanVar
@@ -1323,7 +1363,7 @@ class SearchTab(ttk.Frame):
                             "Control_R", "Alt_L", "Alt_R", "Return",
                             "Escape", "Prior", "Next"):
             return
-        self.app.set_tab_title(self, derive_title(self.ent.get()))
+        self.app.set_tab_title(self, self.tabbar_title())
         if self._after_filter:
             self.after_cancel(self._after_filter)
             self._after_filter = None
@@ -1355,10 +1395,18 @@ class SearchTab(ttk.Frame):
             self._last_fit_text = None       # a refresh refits the columns
         text = self.ent.get().strip()
         self._applied_text = text
-        self.app.set_tab_title(self, derive_title(text))
+        self.app.set_tab_title(self, self.tabbar_title())
         q = Query(text)
         src = self.app.index.snapshot()
-        if SUBS_KEY in self.kinds():
+        if self.duplicates:
+            if self._dup_cache[0] is not src:      # not on every keystroke
+                self._dup_cache = (src, potential_duplicates(src))
+            found = self._dup_cache[1]
+            if SUBS_KEY in self.kinds():   # subtitles are looked up in all
+                keep = set(map(id, with_subtitles(src)))
+                found = [e for e in found if id(e) in keep]
+            src = found
+        elif SUBS_KEY in self.kinds():
             src = with_subtitles(src)
         exts = type_extensions(self.kinds())
         if exts:
@@ -1788,7 +1836,10 @@ class SearchTab(ttk.Frame):
         return "break"
 
     def tabbar_title(self):
-        return derive_title(self.ent.get())
+        title = derive_title(self.ent.get())
+        if self.duplicates:
+            return "Duplicates: " + title if title else "Duplicates"
+        return title
 
     def on_properties(self, _event=None):
         sel = self.selected_entries()
@@ -1837,6 +1888,7 @@ class TwoovieApp(tk.Tk):
         self.current = None
         self.closed_tabs = []      # (position, search text, type buttons)
         self._menu_paths = {}      # Folders menu index -> folder path
+        self._status_timer = None
         self._hover_path = None
         self.last_scan_roots = []
 
@@ -1885,6 +1937,8 @@ class TwoovieApp(tk.Tk):
                            command=self.close_tab)
         m_file.add_command(label="Reopen closed tab",
                            accelerator="Ctrl+Shift+T", command=self.reopen_tab)
+        m_file.add_command(label="Potential duplicates",
+                           command=self.show_duplicates)
         m_file.add_separator()
         m_file.add_command(label="Quit", command=self.on_close)
         menubar.add_cascade(label="File", menu=m_file)
@@ -2276,14 +2330,16 @@ class TwoovieApp(tk.Tk):
         if tab not in self.search_tabs:
             return
         text, kinds = tab.ent.get(), tab.kinds()
-        if text.strip() or kinds:         # blank tabs aren't worth reopening
+        # blank tabs aren't worth reopening
+        if text.strip() or kinds or tab.duplicates:
             self.closed_tabs.append((self.search_tabs.index(tab), text,
-                                     kinds))
+                                     kinds, tab.duplicates))
             del self.closed_tabs[:-20]
         if len(self.search_tabs) == 1:
             tab.ent.delete(0, "end")
             tab.set_kinds(())
-            self.set_tab_title(tab, derive_title(""))
+            tab.duplicates = False
+            self.set_tab_title(tab, "")
             tab.apply_filter()
             self.save_settings()
             return
@@ -2298,11 +2354,18 @@ class TwoovieApp(tk.Tk):
             self.update_status()
         self.save_settings()
 
+    def show_duplicates(self):
+        tab = self.new_tab()
+        tab.duplicates = True
+        tab.apply_filter(force=True)
+        self.save_settings()
+
     def reopen_tab(self):
         if not self.closed_tabs:
             return
-        position, text, kinds = self.closed_tabs.pop()
+        position, text, kinds, duplicates = self.closed_tabs.pop()
         tab = self.new_tab()
+        tab.duplicates = duplicates
         self.search_tabs.remove(tab)
         position = min(position, len(self.search_tabs))
         self.search_tabs.insert(position, tab)
@@ -2328,7 +2391,9 @@ class TwoovieApp(tk.Tk):
 
     def set_status_temp(self, text, ms=2500):
         self.status.config(text=text)
-        self.after(ms, self.update_status)
+        if self._status_timer:
+            self.after_cancel(self._status_timer)
+        self._status_timer = self.after(ms, self.update_status)
 
     def update_index_label(self):
         n = self.index.count
@@ -2365,15 +2430,17 @@ class TwoovieApp(tk.Tk):
     # -- progress polling -------------------------------------------------
 
     def _poll_progress(self):
-        prog = self.index.progress
-        if not prog["done"]:
-            self._show_progress(prog["count"])
-        if not prog["done"] and not self._hover_path:
-            self.status.config(
-                text="Scanning... %s files  %s"
-                % (fmt_count(prog["count"]), prog["current"][:70]))
-        self.update_index_label()
-        self._poll_id = self.after(500, self._poll_progress)
+        try:
+            prog = self.index.progress
+            if not prog["done"]:
+                self._show_progress(prog["count"])
+            if not prog["done"] and not self._hover_path:
+                self.status.config(
+                    text="Scanning... %s files  %s"
+                    % (fmt_count(prog["count"]), prog["current"][:70]))
+            self.update_index_label()
+        finally:                 # keep polling whatever happens
+            self._poll_id = self.after(500, self._poll_progress)
 
     # -- session ----------------------------------------------------------
 
@@ -2405,12 +2472,16 @@ class TwoovieApp(tk.Tk):
         kinds = self.settings.get("tab_kinds", [])
         if not isinstance(kinds, list):
             kinds = []
+        dups = self.settings.get("tab_duplicates", [])
+        if not isinstance(dups, list):
+            dups = []
         for i, (tab, q) in enumerate(zip(self.search_tabs, queries)):
+            tab.duplicates = i < len(dups) and dups[i] is True
             if i < len(kinds) and isinstance(kinds[i], list):
                 tab.set_kinds(kinds[i])
             if q:
                 tab.ent.insert(0, q)
-            self.set_tab_title(tab, derive_title(q))
+            self.set_tab_title(tab, tab.tabbar_title())
             tab.apply_filter()
         active = self.settings.get("active_tab", 0)
         if isinstance(active, int) and 0 <= active < len(self.search_tabs):
@@ -2430,6 +2501,7 @@ class TwoovieApp(tk.Tk):
             s["active_tab"] = 0
         s["tab_queries"] = [t.ent.get() for t in self.search_tabs]
         s["tab_kinds"] = [t.kinds() for t in self.search_tabs]
+        s["tab_duplicates"] = [t.duplicates for t in self.search_tabs]
         s["geom"] = self.geometry()
         self.settings = s
         save_json(SETTINGS_FILE, s)
@@ -2579,6 +2651,11 @@ TYPE BUTTONS (left of [+])
   Show only images, video, audio, documents or archives. Several can be
   on at once; they combine with the filter text. The button right of
   the video button shows only videos with subtitles in the same folder.
+
+POTENTIAL DUPLICATES (File menu)
+  Opens a tab with files that share size and name (over 20 KB) or size and
+  extension (over 16 MB) with another file; not .vob, *-fanart.jpg or
+  *-poster.jpg. Nothing is compared byte by byte: check before deleting.
 
 SORTING
   Click a column header: ascending -> descending -> neutral. The active
